@@ -4,14 +4,18 @@ hmi.py
 Tkinter HMI for the skateboard production line.
 
 Features:
-  - Clear step-by-step live pipeline diagram (Make -> Part QC -> Ready Bin
-    -> Assembly -> Final QC -> Package -> Shipped) with full labels and
-    live bin/shipped counts
-  - Live plain-English activity banner explaining each manufacturing,
-    inspection, rejection, and assembly step as it happens
-  - KPI cards for Shipped Boards, Rejected Items (parts vs. boards), and QC Pass Rate
-  - Start / Stop / Reset controls and adjustable speed selector (0.5x to 4x)
-  - Scrollable Rejection Log with item, station, and specific defect reason
+  - Clear 7-stage live pipeline diagram (Make -> Part QC -> Ready Bin
+    -> Assembly -> Final QC -> Package -> Shipped) for Deck, Trucks,
+    Wheels, and Bearings
+  - Live plain-English step banner, speed selector (0.5x to 4x), and
+    Add Work Order batch queueing
+  - E10 Deck Press Resin Curing Control: PID-controlled electrical heater
+    with live temperature/output readouts, manual toggle, simulated heater
+    trip & thermal fault alarm (< 55 °C) that halts production until
+    recovered and acknowledged
+  - Background InfluxDB telemetry writer (writes to bucket `factory` when
+    InfluxDB is running; fails silently if offline)
+  - Download PDF Report button for overall production recorded so far
 
 Run:
     python hmi.py
@@ -26,7 +30,7 @@ import random
 import sys
 import threading
 import tkinter as tk
-from datetime import datetime
+from datetime import datetime, timezone
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
@@ -56,6 +60,8 @@ GREEN_HOVER    = "#16a34a"
 RED            = "#ef4444"
 RED_HOVER      = "#dc2626"
 AMBER          = "#f59e0b"
+INDIGO         = "#6366f1"
+INDIGO_HOVER   = "#4f46e5"
 
 COMP_COLORS = {
     "deck":       "#38bdf8",
@@ -80,15 +86,15 @@ FONT_MONO = "Consolas"
 # ---------------------------------------------------------------------------
 # Pipeline canvas layout
 # ---------------------------------------------------------------------------
-_CW, _CH = 980, 248
+_CW, _CH = 980, 224
 
 _LANE_Y = {
-    "deck":     66,
-    "trucks":   114,
-    "wheels":   162,
-    "bearings": 210,
+    "deck":     60,
+    "trucks":   102,
+    "wheels":   144,
+    "bearings": 186,
 }
-_CTR_Y = 138
+_CTR_Y = 123
 
 _X_LABEL = 58
 _X_MAKE  = 176
@@ -100,16 +106,16 @@ _X_PACK  = 818
 _X_SHIP  = 924
 
 _ASSM_IN_Y = {
-    "deck":     _CTR_Y - 51,
-    "trucks":   _CTR_Y - 17,
-    "wheels":   _CTR_Y + 17,
-    "bearings": _CTR_Y + 51,
+    "deck":     _CTR_Y - 45,
+    "trucks":   _CTR_Y - 15,
+    "wheels":   _CTR_Y + 15,
+    "bearings": _CTR_Y + 45,
 }
 
 # ---------------------------------------------------------------------------
-# Timing
+# Timing & Thermal PID parameters (Deck Press Resin Curing Heater)
 # ---------------------------------------------------------------------------
-STEP_DELAY = 0.40  # base seconds per stage at 1x speed (~1/10 original speed)
+STEP_DELAY = 0.40
 SPEED_OPTIONS = (
     ("0.5x Slow", 0.5),
     ("1x Normal", 1.0),
@@ -117,15 +123,35 @@ SPEED_OPTIONS = (
     ("4x Turbo",  4.0),
 )
 
+TEMP_SETPOINT   = 65.0   # °C — target deck laminating press resin temp
+TEMP_MIN_FAULT  = 55.0   # °C — fault threshold below which curing fails
+COOLING_RATE    = 0.30   # °C/s passive heat loss
+HEATER_GAIN     = 0.50   # °C/s gain at 100 % heater output
+HEATER_FAIL_AT  = 60     # simulated hardware heater trip tick
+HEATER_FAIL_DUR = 120
+
 # ---------------------------------------------------------------------------
-# Internal event protocol (production thread -> UI thread via queue)
+# Internal event protocol (worker threads -> UI thread via queue)
 # ---------------------------------------------------------------------------
-EVT_ASSEMBLED = "assembled"
-EVT_REJECTED  = "rejected"
-EVT_STAGE     = "stage"
-EVT_BINS      = "bins"
-EVT_STATUS    = "status"
-EVT_STOPPED   = "stopped"
+EVT_ASSEMBLED      = "assembled"
+EVT_REJECTED       = "rejected"
+EVT_STAGE          = "stage"
+EVT_BINS           = "bins"
+EVT_STATUS         = "status"
+EVT_STOPPED        = "stopped"
+EVT_TEMP           = "temp"
+EVT_FAULT          = "fault"
+EVT_RECOVERED      = "recovered"
+EVT_HEATER_TRIPPED = "heater_tripped"
+
+# ---------------------------------------------------------------------------
+# InfluxDB / Grafana settings (match e10/docker-compose.yml)
+# ---------------------------------------------------------------------------
+INFLUX_URL    = os.getenv("INFLUX_URL", "http://localhost:8086")
+INFLUX_TOKEN  = os.getenv("INFLUX_TOKEN", "my-super-secret-token")
+INFLUX_ORG    = os.getenv("INFLUX_ORG", "lecture")
+INFLUX_BUCKET = os.getenv("INFLUX_BUCKET", "factory")
+INFLUX_LINE   = os.getenv("INFLUX_LINE", "skateboard-hmi")
 
 
 def _rounded_rect_points(
@@ -148,11 +174,177 @@ def _rounded_rect_points(
 
 
 # ---------------------------------------------------------------------------
+# InfluxDB writer (background thread)
+# ---------------------------------------------------------------------------
+
+class InfluxDBWriter(threading.Thread):
+    """Forwards HMI/MES telemetry to InfluxDB without blocking the UI thread."""
+
+    def __init__(self, line_tag: str = INFLUX_LINE) -> None:
+        super().__init__(daemon=True, name=f"InfluxDBWriter-{line_tag}")
+        self._line_tag = line_tag
+        self._q: queue.Queue = queue.Queue(maxsize=120)
+
+    def push(self, data: dict) -> None:
+        try:
+            self._q.put_nowait(data)
+        except queue.Full:
+            pass
+
+    def stop(self) -> None:
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def run(self) -> None:
+        try:
+            from influxdb_client import InfluxDBClient, Point
+            from influxdb_client.client.write_api import SYNCHRONOUS
+
+            client = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG)
+            write_api = client.write_api(write_options=SYNCHRONOUS)
+        except Exception:
+            return
+
+        try:
+            while True:
+                data = self._q.get()
+                if data is None:
+                    break
+                try:
+                    point = (
+                        Point("machine")
+                        .tag("line", self._line_tag)
+                        .field("temperature",   float(data.get("temperature", TEMP_SETPOINT)))
+                        .field("temp_setpoint", float(TEMP_SETPOINT))
+                        .field("heater_output", float(data.get("heater_output", 60.0)))
+                        .field("heater_ok",     int(data.get("manual_on", True)))
+                        .field("heater_on",     int(data.get("manual_on", True)))
+                        .field("fault",         int(data.get("fault", False)))
+                        .field("parts_total",   int(data.get("parts_total", 0)))
+                        .field("rejects",       int(data.get("rejects", 0)))
+                        .field("yield_pct",     float(data.get("yield_pct", 100.0)))
+                        .field("state",         str(data.get("state", "Standby")))
+                        .time(datetime.now(timezone.utc))
+                    )
+                    write_api.write(bucket=INFLUX_BUCKET, record=point)
+                except Exception:
+                    pass
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# PID Controller & Thermal Controller thread
+# ---------------------------------------------------------------------------
+
+class PIDController:
+    """Discrete PID controller with anti-windup integral clamping."""
+
+    def __init__(
+        self,
+        kp: float,
+        ki: float,
+        kd: float,
+        setpoint: float,
+        out_min: float = 0.0,
+        out_max: float = 100.0,
+        initial_integral: float = 0.0,
+    ) -> None:
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.setpoint = setpoint
+        self.out_min, self.out_max = out_min, out_max
+        self._integral   = initial_integral
+        self._prev_error = 0.0
+
+    def compute(self, measured: float, dt: float) -> float:
+        error = self.setpoint - measured
+        self._integral = max(-100.0, min(100.0, self._integral + error * dt))
+        derivative = (error - self._prev_error) / dt if dt > 0 else 0.0
+        self._prev_error = error
+        output = self.kp * error + self.ki * self._integral + self.kd * derivative
+        return max(self.out_min, min(self.out_max, output))
+
+
+class ThermalController(threading.Thread):
+    """Simulates skateboard deck press curing temp with a PID electrical heater."""
+
+    _SS_INTEGRAL = COOLING_RATE / HEATER_GAIN * 100.0 / 2.0  # 30.0
+
+    def __init__(
+        self,
+        event_queue: queue.Queue,
+        thermal_stop: threading.Event,
+        heater_enabled: threading.Event,
+    ) -> None:
+        super().__init__(daemon=True, name="ThermalController")
+        self._q              = event_queue
+        self._stop           = thermal_stop
+        self._heater_enabled = heater_enabled
+        self._pid = PIDController(
+            kp=10.0, ki=2.0, kd=0.5,
+            setpoint=TEMP_SETPOINT,
+            initial_integral=self._SS_INTEGRAL,
+        )
+        self.temperature   = TEMP_SETPOINT
+        self.heater_output = COOLING_RATE / HEATER_GAIN * 100.0
+        self._fault        = False
+        self._tick         = 0
+        self._hw_tripped   = False
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            self._tick += 1
+            dt = 1.0
+
+            if self._tick == HEATER_FAIL_AT and not self._hw_tripped:
+                self._hw_tripped = True
+                self._heater_enabled.clear()
+                self._q.put({"type": EVT_HEATER_TRIPPED})
+
+            manual_on      = self._heater_enabled.is_set()
+            effective_gain = HEATER_GAIN if manual_on else 0.0
+
+            self.heater_output = self._pid.compute(self.temperature, dt)
+            dT = (
+                -COOLING_RATE
+                + effective_gain * (self.heater_output / 100.0)
+                + random.uniform(-0.05, 0.05)
+            )
+            self.temperature = max(-10.0, self.temperature + dT)
+
+            if not self._fault:
+                if self.temperature < TEMP_MIN_FAULT:
+                    self._fault        = True
+                    self.heater_output = 0.0
+                    self._q.put({"type": EVT_FAULT, "temp": self.temperature})
+            else:
+                if self.temperature >= TEMP_MIN_FAULT:
+                    self._fault = False
+                    self._q.put({"type": EVT_RECOVERED, "temp": self.temperature})
+
+            self._q.put({
+                "type":      EVT_TEMP,
+                "temp":      self.temperature,
+                "heater":    self.heater_output,
+                "fault":     self._fault,
+                "manual_on": manual_on,
+            })
+
+            if self._stop.wait(timeout=dt):
+                break
+
+
+# ---------------------------------------------------------------------------
 # Instrumented production line
 # ---------------------------------------------------------------------------
 
 class InstrumentedLine(ProductionLine):
-    """ProductionLine that emits detailed stage/counter events and respects stop."""
+    """ProductionLine emitting stage/counter events with optional WorkOrder target."""
 
     def __init__(
         self,
@@ -181,7 +373,6 @@ class InstrumentedLine(ProductionLine):
         return f"Order #{self.order_number} ({self.order_name}) · " if self.order_number else ""
 
     def _wait_step(self, factor: float = 1.0) -> bool:
-        """Sleep for one step while staying immediately interruptible by stop."""
         delay = max(0.03, self._get_delay() * factor)
         return not self._stop.wait(timeout=delay)
 
@@ -193,7 +384,6 @@ class InstrumentedLine(ProductionLine):
         outcome: str = "active",
         factor: float = 1.0,
     ) -> bool:
-        """Emit a stage event and wait; return False if stopped."""
         if self._stop.is_set():
             return False
         self._q.put({
@@ -316,7 +506,7 @@ class InstrumentedLine(ProductionLine):
         if not self._stage(
             "packaging",
             "skateboard",
-            f"Step 6 · Package — Wrapping Skateboard #{board.serial} for shipment...",
+            f"{self._prefix()}Step 6 · Package — Wrapping Skateboard #{board.serial} for shipment...",
         ):
             return None
 
@@ -372,21 +562,32 @@ class HMI(tk.Tk):
 
     def __init__(self) -> None:
         super().__init__()
-        self.title("Skateboard Production Line — Operator HMI")
+        self.title("Skateboard Production Line — Operator HMI (E10)")
         self.configure(bg=BG)
-        self.geometry("1075x860")
-        self.minsize(1020, 740)
+        self.geometry("1100x920")
+        self.minsize(1020, 780)
 
-        self._q            : queue.Queue             = queue.Queue()
-        self._stop_event   : threading.Event         = threading.Event()
-        self._thread       : threading.Thread | None = None
-        self._speed_mult   : float                   = 1.0
+        self._q                  : queue.Queue             = queue.Queue()
+        self._stop_event         : threading.Event         = threading.Event()
+        self._thermal_stop_event : threading.Event         = threading.Event()
+        self._heater_enabled     : threading.Event         = threading.Event()
+        self._heater_enabled.set()
 
-        self._n_assembled  = 0
-        self._n_part_rej   = 0
-        self._n_board_rej  = 0
-        self._n_passed_qc  = 0
-        self._bin_counts   = {n: 0 for n in ProductionLine.COMPONENT_NAMES}
+        self._thread         : threading.Thread | None = None
+        self._thermal_thread : threading.Thread | None = None
+        self._speed_mult     : float                   = 1.0
+
+        self._thermal_fault  = False
+        self._current_temp   = TEMP_SETPOINT
+        self._machine_state  = "Standby"
+        self._influx         = InfluxDBWriter(line_tag=INFLUX_LINE)
+        self._influx.start()
+
+        self._n_assembled     = 0
+        self._n_part_rej      = 0
+        self._n_board_rej     = 0
+        self._n_passed_qc     = 0
+        self._bin_counts      = {n: 0 for n in ProductionLine.COMPONENT_NAMES}
         self._reject_records: list[dict] = []
         self._shipped_records: list[dict] = []
 
@@ -395,18 +596,20 @@ class HMI(tk.Tk):
         self._current_wo: WorkOrder | None = None
         self._order_progress: dict[int, LineData] = {}
 
-        self._active_stage : str | None              = None
-        self._stage_items  : dict[str, tuple]        = {}
-        self._bin_texts    : dict[str, int]          = {}
-        self._ship_text_id : int                     = 0
-        self._speed_btns   : dict[float, tk.Button]  = {}
-        self._poll_id      : str | None              = None
+        self._active_stage : str | None             = None
+        self._stage_items  : dict[str, tuple]       = {}
+        self._bin_texts    : dict[str, int]         = {}
+        self._ship_text_id : int                    = 0
+        self._speed_btns   : dict[float, tk.Button] = {}
+        self._poll_id      : str | None             = None
 
         self._build_ui()
         self._poll()
 
     def destroy(self) -> None:
         self._stop_event.set()
+        self._thermal_stop_event.set()
+        self._influx.stop()
         if self._poll_id is not None:
             try:
                 self.after_cancel(self._poll_id)
@@ -420,39 +623,37 @@ class HMI(tk.Tk):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        shell = tk.Frame(self, bg=BG, padx=20, pady=12)
+        shell = tk.Frame(self, bg=BG, padx=18, pady=10)
         shell.pack(fill="both", expand=True)
 
         self._build_header(shell)
         self._build_metrics_and_controls(shell)
         self._build_work_order_bar(shell)
+        self._build_thermal_panel(shell)
         self._build_pipeline_section(shell)
         self._build_rejection_log(shell)
 
     def _build_header(self, parent: tk.Frame) -> None:
         hdr = tk.Frame(parent, bg=BG)
-        hdr.pack(fill="x", pady=(0, 8))
+        hdr.pack(fill="x", pady=(0, 6))
 
         left = tk.Frame(hdr, bg=BG)
         left.pack(side="left", anchor="w")
         tk.Label(
             left,
-            text="MANUFACTURING CONTROL DASHBOARD",
-            bg=BG, fg=ACCENT,
-            font=(FONT_UI, 8, "bold"),
+            text="MANUFACTURING CONTROL DASHBOARD · E10",
+            bg=BG, fg=ACCENT, font=(FONT_UI, 8, "bold"),
         ).pack(anchor="w")
         tk.Label(
             left,
             text="Skateboard Production Line",
-            bg=BG, fg=FG,
-            font=(FONT_UI, 19, "bold"),
+            bg=BG, fg=FG, font=(FONT_UI, 18, "bold"),
         ).pack(anchor="w")
         tk.Label(
             left,
-            text="Makes 4 parts (deck, trucks, wheels, bearings) → checks quality → assembles & packages finished skateboards",
-            bg=BG, fg=FG_DIM,
-            font=(FONT_UI, 9),
-        ).pack(anchor="w", pady=(1, 0))
+            text="Makes 4 parts (deck, trucks, wheels, bearings) → checks quality → cures deck press & packages boards",
+            bg=BG, fg=FG_DIM, font=(FONT_UI, 9),
+        ).pack(anchor="w")
 
         right = tk.Frame(hdr, bg=BG)
         right.pack(side="right", anchor="ne", pady=4)
@@ -460,8 +661,8 @@ class HMI(tk.Tk):
         tk.Button(
             right, text="📄  Download PDF Report",
             command=self._download_pdf_report,
-            bg="#6366f1", fg="#ffffff",
-            activebackground="#4f46e5", activeforeground="#ffffff",
+            bg=INDIGO, fg="#ffffff",
+            activebackground=INDIGO_HOVER, activeforeground="#ffffff",
             font=(FONT_UI, 9, "bold"),
             padx=11, pady=6, relief="flat", cursor="hand2",
         ).pack(side="left", padx=(0, 8))
@@ -472,59 +673,48 @@ class HMI(tk.Tk):
         )
         badge.pack(side="left")
         self._status_dot = tk.Label(
-            badge, text="●", bg=SURFACE, fg=AMBER,
-            font=(FONT_UI, 11, "bold"),
+            badge, text="●", bg=SURFACE, fg=AMBER, font=(FONT_UI, 11, "bold")
         )
         self._status_dot.pack(side="left", padx=(0, 7))
         self._status_var = tk.StringVar(value="IDLE")
         tk.Label(
             badge, textvariable=self._status_var,
-            bg=SURFACE, fg=FG,
-            font=(FONT_UI, 10, "bold"),
+            bg=SURFACE, fg=FG, font=(FONT_UI, 10, "bold"),
         ).pack(side="left")
 
     def _build_metrics_and_controls(self, parent: tk.Frame) -> None:
         row = tk.Frame(parent, bg=BG)
-        row.pack(fill="x", pady=(0, 10))
+        row.pack(fill="x", pady=(0, 8))
 
-        self._assembled_var    = tk.StringVar(value="0")
-        self._rejected_var     = tk.StringVar(value="0")
-        self._reject_sub_var   = tk.StringVar(value="0 parts · 0 boards")
-        self._yield_var        = tk.StringVar(value="—")
-        self._yield_sub_var    = tk.StringVar(value="0 / 0 QC checks passed")
+        self._assembled_var  = tk.StringVar(value="0")
+        self._rejected_var   = tk.StringVar(value="0")
+        self._reject_sub_var = tk.StringVar(value="0 parts · 0 boards")
+        self._yield_var      = tk.StringVar(value="—")
+        self._yield_sub_var  = tk.StringVar(value="0 / 0 QC checks passed")
 
         self._kpi_card(
-            row,
-            title="SHIPPED BOARDS",
-            value_var=self._assembled_var,
-            sub_var=tk.StringVar(value="Passed final QC & packaged"),
-            color=GREEN,
+            row, "SHIPPED BOARDS", self._assembled_var,
+            tk.StringVar(value="Passed final QC & packaged"), GREEN,
+        ).pack(side="left", fill="both", expand=True, padx=(0, 8))
+
+        self._kpi_card(
+            row, "TOTAL REJECTS", self._rejected_var,
+            self._reject_sub_var, RED,
+        ).pack(side="left", fill="both", expand=True, padx=(0, 8))
+
+        self._kpi_card(
+            row, "QC PASS RATE", self._yield_var,
+            self._yield_sub_var, ACCENT,
         ).pack(side="left", fill="both", expand=True, padx=(0, 10))
-
-        self._kpi_card(
-            row,
-            title="TOTAL REJECTS",
-            value_var=self._rejected_var,
-            sub_var=self._reject_sub_var,
-            color=RED,
-        ).pack(side="left", fill="both", expand=True, padx=(0, 10))
-
-        self._kpi_card(
-            row,
-            title="QC PASS RATE",
-            value_var=self._yield_var,
-            sub_var=self._yield_sub_var,
-            color=ACCENT,
-        ).pack(side="left", fill="both", expand=True, padx=(0, 12))
 
         ctrl = tk.Frame(
-            row, bg=SURFACE, padx=14, pady=10,
+            row, bg=SURFACE, padx=12, pady=8,
             highlightthickness=1, highlightbackground=BORDER,
         )
         ctrl.pack(side="right", fill="y")
 
         btn_row = tk.Frame(ctrl, bg=SURFACE)
-        btn_row.pack(fill="x", pady=(0, 8))
+        btn_row.pack(fill="x", pady=(0, 6))
 
         self._btn_start = tk.Button(
             btn_row, text="▶  Start",
@@ -532,7 +722,7 @@ class HMI(tk.Tk):
             activebackground=GREEN_HOVER, activeforeground="#ffffff",
             disabledforeground="#3b5e47",
             font=(FONT_UI, 10, "bold"),
-            width=9, pady=5, relief="flat", cursor="hand2",
+            width=9, pady=4, relief="flat", cursor="hand2",
             command=self._start,
         )
         self._btn_start.pack(side="left", padx=(0, 6))
@@ -543,9 +733,9 @@ class HMI(tk.Tk):
             activebackground=RED_HOVER, activeforeground="#ffffff",
             disabledforeground="#8a4b4f",
             font=(FONT_UI, 10, "bold"),
-            width=9, pady=5, relief="flat", cursor="hand2",
+            width=9, pady=4, relief="flat", cursor="hand2",
             state="disabled",
-            command=self._stop,
+            command=self._stop_all,
         )
         self._btn_stop.pack(side="left", padx=(0, 6))
 
@@ -555,7 +745,7 @@ class HMI(tk.Tk):
             activebackground=BORDER_BRIGHT, activeforeground=FG,
             disabledforeground=FG_MUTED,
             font=(FONT_UI, 9, "bold"),
-            width=8, pady=5, relief="flat", cursor="hand2",
+            width=8, pady=4, relief="flat", cursor="hand2",
             command=self._reset_all,
         )
         self._btn_reset.pack(side="left")
@@ -563,15 +753,12 @@ class HMI(tk.Tk):
         spd_row = tk.Frame(ctrl, bg=SURFACE)
         spd_row.pack(fill="x")
         tk.Label(
-            spd_row, text="Speed:",
-            bg=SURFACE, fg=FG_DIM,
-            font=(FONT_UI, 8, "bold"),
+            spd_row, text="Speed:", bg=SURFACE, fg=FG_DIM, font=(FONT_UI, 8, "bold")
         ).pack(side="left", padx=(0, 6))
 
         for label, mult in SPEED_OPTIONS:
             btn = tk.Button(
-                spd_row, text=label,
-                font=(FONT_UI, 8, "bold"),
+                spd_row, text=label, font=(FONT_UI, 8, "bold"),
                 padx=7, pady=2, relief="flat", cursor="hand2",
                 command=lambda m=mult: self._set_speed(m),
             )
@@ -588,35 +775,22 @@ class HMI(tk.Tk):
         color: str,
     ) -> tk.Frame:
         card = tk.Frame(
-            parent, bg=SURFACE,
-            highlightthickness=1, highlightbackground=BORDER,
+            parent, bg=SURFACE, highlightthickness=1, highlightbackground=BORDER
         )
         tk.Frame(card, bg=color, height=3).pack(fill="x")
-        body = tk.Frame(card, bg=SURFACE, padx=14, pady=6)
+        body = tk.Frame(card, bg=SURFACE, padx=12, pady=5)
         body.pack(fill="both", expand=True)
-        tk.Label(
-            body, text=title,
-            bg=SURFACE, fg=FG_DIM,
-            font=(FONT_UI, 8, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            body, textvariable=value_var,
-            bg=SURFACE, fg=color,
-            font=(FONT_MONO, 21, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            body, textvariable=sub_var,
-            bg=SURFACE, fg=FG_MUTED,
-            font=(FONT_UI, 8),
-        ).pack(anchor="w")
+        tk.Label(body, text=title, bg=SURFACE, fg=FG_DIM, font=(FONT_UI, 8, "bold")).pack(anchor="w")
+        tk.Label(body, textvariable=value_var, bg=SURFACE, fg=color, font=(FONT_MONO, 19, "bold")).pack(anchor="w")
+        tk.Label(body, textvariable=sub_var, bg=SURFACE, fg=FG_MUTED, font=(FONT_UI, 8)).pack(anchor="w")
         return card
 
     def _build_work_order_bar(self, parent: tk.Frame) -> None:
         bar = tk.Frame(
-            parent, bg=SURFACE, padx=12, pady=7,
+            parent, bg=SURFACE, padx=12, pady=6,
             highlightthickness=1, highlightbackground=BORDER,
         )
-        bar.pack(fill="x", pady=(0, 10))
+        bar.pack(fill="x", pady=(0, 8))
 
         self._btn_add_wo = tk.Button(
             bar, text="+  Add Work Order",
@@ -648,76 +822,134 @@ class HMI(tk.Tk):
             bg=SURFACE, fg=FG_DIM, font=(FONT_UI, 9), anchor="w",
         ).pack(side="left", fill="x", expand=True)
 
-    def _build_pipeline_section(self, parent: tk.Frame) -> None:
+    def _build_thermal_panel(self, parent: tk.Frame) -> None:
         card = tk.Frame(
-            parent, bg=SURFACE, padx=14, pady=10,
+            parent, bg=SURFACE, padx=12, pady=7,
             highlightthickness=1, highlightbackground=BORDER,
         )
-        card.pack(fill="x", pady=(0, 10))
+        card.pack(fill="x", pady=(0, 8))
 
         top = tk.Frame(card, bg=SURFACE)
-        top.pack(fill="x", pady=(0, 8))
-
+        top.pack(fill="x", pady=(0, 5))
         tk.Label(
-            top, text="LIVE PRODUCTION FLOW",
-            bg=SURFACE, fg=FG,
-            font=(FONT_UI, 10, "bold"),
+            top, text="DECK PRESS RESIN CURING HEATER (PID)",
+            bg=SURFACE, fg=FG, font=(FONT_UI, 9, "bold"),
         ).pack(side="left")
+        tk.Label(
+            top,
+            text=f"Setpoint: {TEMP_SETPOINT:.1f} °C  |  Fault threshold: < {TEMP_MIN_FAULT:.0f} °C (halted until recovered)",
+            bg=SURFACE, fg=FG_MUTED, font=(FONT_UI, 8),
+        ).pack(side="right")
+
+        row = tk.Frame(card, bg=SURFACE)
+        row.pack(fill="x")
+
+        t_box = tk.Frame(row, bg=SURFACE_HEADER, padx=12, pady=4, highlightthickness=1, highlightbackground=BORDER)
+        t_box.pack(side="left", padx=(0, 8))
+        tk.Label(t_box, text="TEMPERATURE", bg=SURFACE_HEADER, fg=FG_DIM, font=(FONT_UI, 7, "bold")).pack(anchor="w")
+        self._temp_var = tk.StringVar(value="—")
+        self._temp_label = tk.Label(t_box, textvariable=self._temp_var, bg=SURFACE_HEADER, fg=FG_DIM, font=(FONT_MONO, 14, "bold"))
+        self._temp_label.pack(anchor="w")
+
+        h_box = tk.Frame(row, bg=SURFACE_HEADER, padx=12, pady=4, highlightthickness=1, highlightbackground=BORDER)
+        h_box.pack(side="left", padx=(0, 8))
+        tk.Label(h_box, text="HEATER OUTPUT", bg=SURFACE_HEADER, fg=FG_DIM, font=(FONT_UI, 7, "bold")).pack(anchor="w")
+        h_sub = tk.Frame(h_box, bg=SURFACE_HEADER)
+        h_sub.pack(anchor="w")
+        self._heater_var = tk.StringVar(value="—")
+        self._heater_label = tk.Label(h_sub, textvariable=self._heater_var, bg=SURFACE_HEADER, fg=FG_DIM, font=(FONT_MONO, 14, "bold"))
+        self._heater_label.pack(side="left")
+        self._heater_hw_var = tk.StringVar(value="")
+        self._heater_hw_label = tk.Label(h_sub, textvariable=self._heater_hw_var, bg=SURFACE_HEADER, fg=FG_DIM, font=(FONT_UI, 8, "bold"))
+        self._heater_hw_label.pack(side="left", padx=(8, 0))
+
+        p_box = tk.Frame(row, bg=SURFACE_HEADER, padx=12, pady=4, highlightthickness=1, highlightbackground=BORDER)
+        p_box.pack(side="left", padx=(0, 8))
+        tk.Label(p_box, text="PID STATUS", bg=SURFACE_HEADER, fg=FG_DIM, font=(FONT_UI, 7, "bold")).pack(anchor="w")
+        self._pid_var = tk.StringVar(value="IDLE")
+        self._pid_label = tk.Label(p_box, textvariable=self._pid_var, bg=SURFACE_HEADER, fg=FG_DIM, font=(FONT_UI, 10, "bold"))
+        self._pid_label.pack(anchor="w", pady=2)
+
+        self._heater_btn = tk.Button(
+            row, text="● HEATER ON",
+            bg=GREEN, fg="#06210f",
+            activebackground=GREEN_HOVER, activeforeground="#ffffff",
+            font=(FONT_UI, 9, "bold"),
+            width=14, pady=6, relief="flat", cursor="hand2",
+            command=self._toggle_heater,
+        )
+        self._heater_btn.pack(side="left", padx=(0, 10))
+
+        self._alarm_bar = tk.Frame(
+            row, bg=SURFACE_HEADER, padx=10, pady=6,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        self._alarm_bar.pack(side="left", fill="both", expand=True)
+        self._alarm_var = tk.StringVar(value="THERMAL: IDLE")
+        self._alarm_label = tk.Label(
+            self._alarm_bar, textvariable=self._alarm_var,
+            bg=SURFACE_HEADER, fg=FG_DIM, font=(FONT_UI, 8, "bold"), anchor="w",
+        )
+        self._alarm_label.pack(side="left", fill="x", expand=True)
+        self._reset_btn = tk.Button(
+            self._alarm_bar, text="RESET ALARM",
+            bg=AMBER, fg="#0f172a", activebackground="#d97706",
+            font=(FONT_UI, 8, "bold"),
+            padx=8, pady=2, relief="flat", cursor="hand2",
+            state="disabled",
+            command=self._reset_alarm,
+        )
+        self._reset_btn.pack(side="right", padx=(6, 0))
+
+    def _build_pipeline_section(self, parent: tk.Frame) -> None:
+        card = tk.Frame(
+            parent, bg=SURFACE, padx=12, pady=8,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        card.pack(fill="x", pady=(0, 8))
+
+        top = tk.Frame(card, bg=SURFACE)
+        top.pack(fill="x", pady=(0, 6))
+        tk.Label(top, text="LIVE PRODUCTION FLOW", bg=SURFACE, fg=FG, font=(FONT_UI, 10, "bold")).pack(side="left")
 
         legend = tk.Frame(top, bg=SURFACE)
         legend.pack(side="right")
-        legend_items = (
+        for name, col in (
             ("Deck",       COMP_COLORS["deck"]),
             ("Trucks",     COMP_COLORS["trucks"]),
             ("Wheels",     COMP_COLORS["wheels"]),
             ("Bearings",   COMP_COLORS["bearings"]),
             ("Skateboard", COMP_COLORS["skateboard"]),
             ("Rejected",   RED),
-        )
-        for name, col in legend_items:
-            tk.Label(
-                legend, text="●", bg=SURFACE, fg=col,
-                font=(FONT_UI, 10, "bold"),
-            ).pack(side="left", padx=(8, 2))
-            tk.Label(
-                legend, text=name, bg=SURFACE, fg=FG_DIM,
-                font=(FONT_UI, 8),
-            ).pack(side="left")
+        ):
+            tk.Label(legend, text="●", bg=SURFACE, fg=col, font=(FONT_UI, 9, "bold")).pack(side="left", padx=(7, 2))
+            tk.Label(legend, text=name, bg=SURFACE, fg=FG_DIM, font=(FONT_UI, 8)).pack(side="left")
 
-        # Plain-English live step narrative banner
-        banner = tk.Frame(
-            card, bg=SURFACE_HEADER,
-            highlightthickness=1, highlightbackground=BORDER,
-        )
-        banner.pack(fill="x", pady=(0, 10))
+        banner = tk.Frame(card, bg=SURFACE_HEADER, highlightthickness=1, highlightbackground=BORDER)
+        banner.pack(fill="x", pady=(0, 8))
         self._banner_stripe = tk.Frame(banner, bg=ACCENT, width=5)
         self._banner_stripe.pack(side="left", fill="y")
 
         self._step_var = tk.StringVar(
-            value="Ready — Press Start to watch parts get made, inspected, binned, assembled, and shipped."
+            value="Ready — Press Start to watch parts get made, inspected, binned, pressed, assembled, and shipped."
         )
         self._step_label = tk.Label(
             banner, textvariable=self._step_var,
-            bg=SURFACE_HEADER, fg=FG,
-            font=(FONT_UI, 9, "bold"),
-            padx=12, pady=7, anchor="w",
+            bg=SURFACE_HEADER, fg=FG, font=(FONT_UI, 9, "bold"),
+            padx=10, pady=5, anchor="w",
         )
         self._step_label.pack(fill="x")
 
         self._build_pipeline_canvas(card)
 
     def _build_pipeline_canvas(self, parent: tk.Frame) -> None:
-        wrap = tk.Frame(parent, bg=SURFACE)
-        wrap.pack(fill="x")
-
         c = tk.Canvas(
-            wrap, bg=SURFACE_HEADER, width=_CW, height=_CH,
+            parent, bg=SURFACE_HEADER, width=_CW, height=_CH,
             highlightthickness=1, highlightbackground=BORDER,
         )
         c.pack(anchor="center")
         self._pipe_canvas = c
 
-        # Column headers explaining each step in plain words
         headers = (
             (_X_LABEL, "COMPONENT",    "4 part types"),
             (_X_MAKE,  "1. MAKE",      "5% defect rate"),
@@ -729,70 +961,41 @@ class HMI(tk.Tk):
             (_X_SHIP,  "7. SHIPPED",   "done"),
         )
         for hx, title, sub in headers:
-            c.create_text(
-                hx, 15, text=title, fill=FG,
-                font=(FONT_UI, 8, "bold"),
-            )
-            c.create_text(
-                hx, 29, text=sub, fill=FG_MUTED,
-                font=(FONT_UI, 7),
-            )
-        c.create_line(14, 41, _CW - 14, 41, fill=BORDER, width=1)
+            c.create_text(hx, 14, text=title, fill=FG, font=(FONT_UI, 8, "bold"))
+            c.create_text(hx, 27, text=sub, fill=FG_MUTED, font=(FONT_UI, 7))
+        c.create_line(14, 37, _CW - 14, 37, fill=BORDER, width=1)
 
-        def stage_box(
-            cx: float, cy: float, w: float, h: float, label: str, key: str
-        ) -> int:
+        def stage_box(cx: float, cy: float, w: float, h: float, label: str, key: str) -> int:
             pts = _rounded_rect_points(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, 8)
-            poly = c.create_polygon(
-                pts, fill=SURFACE_ALT, outline=BORDER_BRIGHT, width=1.4, smooth=False
-            )
-            txt = c.create_text(
-                cx, cy, text=label, fill=FG_DIM,
-                font=(FONT_UI, 8, "bold"), justify="center",
-            )
+            poly = c.create_polygon(pts, fill=SURFACE_ALT, outline=BORDER_BRIGHT, width=1.4)
+            txt = c.create_text(cx, cy, text=label, fill=FG_DIM, font=(FONT_UI, 8, "bold"), justify="center")
             self._stage_items[key] = (poly, txt)
             return txt
 
         def arrow(x1: float, y1: float, x2: float, y2: float) -> None:
-            c.create_line(
-                x1, y1, x2, y2, fill=FG_MUTED, width=1.6,
-                arrow=tk.LAST, arrowshape=(6, 8, 3.5),
-            )
+            c.create_line(x1, y1, x2, y2, fill=FG_MUTED, width=1.6, arrow=tk.LAST, arrowshape=(6, 8, 3.5))
 
-        # Component lanes
         for name, y in _LANE_Y.items():
             title = name.capitalize()
             color = COMP_COLORS[name]
-
-            # Left component pill label
-            pill = _rounded_rect_points(_X_LABEL - 44, y - 15, _X_LABEL + 44, y + 15, 8)
+            pill = _rounded_rect_points(_X_LABEL - 44, y - 13, _X_LABEL + 44, y + 13, 8)
             c.create_polygon(pill, fill=SURFACE, outline=BORDER, width=1)
             c.create_oval(_X_LABEL - 35, y - 5, _X_LABEL - 25, y + 5, fill=color, outline="")
-            c.create_text(
-                _X_LABEL - 19, y, text=title, anchor="w",
-                fill=FG, font=(FONT_UI, 9, "bold"),
-            )
-
+            c.create_text(_X_LABEL - 19, y, text=title, anchor="w", fill=FG, font=(FONT_UI, 9, "bold"))
             c.create_line(_X_LABEL + 44, y, _X_MAKE - 50, y, fill=BORDER, width=1, dash=(3, 3))
 
-            stage_box(_X_MAKE, y, 100, 36, f"Make\n{title}", f"make_{name}")
-            stage_box(_X_QC,   y,  96, 36, "Part QC",        f"qc_{name}")
-            bin_tid = stage_box(_X_BIN,  y, 100, 36, "Bin · 0\nempty", f"bin_{name}")
-            self._bin_texts[name] = bin_tid
+            stage_box(_X_MAKE, y, 100, 32, f"Make\n{title}", f"make_{name}")
+            stage_box(_X_QC,   y,  96, 32, "Part QC",        f"qc_{name}")
+            self._bin_texts[name] = stage_box(_X_BIN, y, 100, 32, "Bin · 0\nempty", f"bin_{name}")
 
             arrow(_X_MAKE + 50, y, _X_QC  - 48, y)
             arrow(_X_QC   + 48, y, _X_BIN - 50, y)
             arrow(_X_BIN  + 50, y, _X_ASSM - 52, _ASSM_IN_Y[name])
 
-        # Downstream shared stations
-        stage_box(
-            _X_ASSM, _CTR_Y, 104, 180, "Assembly\n\n4 Parts\n→ 1 Board", "assembly"
-        )
-        stage_box(_X_FQC,  _CTR_Y, 96, 54, "Final QC\nInspect Board", "final_qc")
-        stage_box(_X_PACK, _CTR_Y, 88, 54, "Package\nWrap Board",     "packaging")
-        self._ship_text_id = stage_box(
-            _X_SHIP, _CTR_Y, 80, 54, "Shipped\n0 boards", "shipped"
-        )
+        stage_box(_X_ASSM, _CTR_Y, 104, 158, "Assembly\n\n4 Parts\n→ 1 Board", "assembly")
+        stage_box(_X_FQC,  _CTR_Y, 96, 50, "Final QC\nInspect Board", "final_qc")
+        stage_box(_X_PACK, _CTR_Y, 88, 50, "Package\nWrap Board",     "packaging")
+        self._ship_text_id = stage_box(_X_SHIP, _CTR_Y, 80, 50, "Shipped\n0 boards", "shipped")
 
         arrow(_X_ASSM + 52, _CTR_Y, _X_FQC  - 48, _CTR_Y)
         arrow(_X_FQC  + 48, _CTR_Y, _X_PACK - 44, _CTR_Y)
@@ -800,73 +1003,34 @@ class HMI(tk.Tk):
 
     def _build_rejection_log(self, parent: tk.Frame) -> None:
         card = tk.Frame(
-            parent, bg=SURFACE, padx=14, pady=10,
+            parent, bg=SURFACE, padx=12, pady=8,
             highlightthickness=1, highlightbackground=BORDER,
         )
         card.pack(fill="both", expand=True)
 
         hdr = tk.Frame(card, bg=SURFACE)
-        hdr.pack(fill="x", pady=(0, 8))
-        tk.Label(
-            hdr, text="QUALITY REJECTION LOG",
-            bg=SURFACE, fg=FG,
-            font=(FONT_UI, 10, "bold"),
-        ).pack(side="left")
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(hdr, text="QUALITY REJECTION LOG", bg=SURFACE, fg=FG, font=(FONT_UI, 9, "bold")).pack(side="left")
 
         self._log_count_var = tk.StringVar(value="0 entries")
-        tk.Label(
-            hdr, textvariable=self._log_count_var,
-            bg=SURFACE_ALT, fg=FG_DIM,
-            font=(FONT_UI, 8, "bold"),
-            padx=8, pady=2,
-        ).pack(side="right")
-        tk.Label(
-            hdr, text="Every item rejected at Part QC or Final QC appears here",
-            bg=SURFACE, fg=FG_MUTED,
-            font=(FONT_UI, 8),
-        ).pack(side="right", padx=(0, 10))
+        tk.Label(hdr, textvariable=self._log_count_var, bg=SURFACE_ALT, fg=FG_DIM, font=(FONT_UI, 8, "bold"), padx=8, pady=2).pack(side="right")
+        tk.Label(hdr, text="Every item rejected at Part QC or Final QC appears here", bg=SURFACE, fg=FG_MUTED, font=(FONT_UI, 8)).pack(side="right", padx=(0, 10))
 
         style = ttk.Style(self)
         style.theme_use("clam")
-        style.configure(
-            "HMI.Treeview",
-            background=SURFACE_HEADER,
-            foreground=FG,
-            fieldbackground=SURFACE_HEADER,
-            borderwidth=0,
-            rowheight=25,
-            font=(FONT_UI, 9),
-        )
-        style.configure(
-            "HMI.Treeview.Heading",
-            background=SURFACE_ALT,
-            foreground=ACCENT,
-            borderwidth=0,
-            relief="flat",
-            font=(FONT_UI, 9, "bold"),
-            padding=(8, 5),
-        )
-        style.map(
-            "HMI.Treeview",
-            background=[("selected", "#1e3a5f")],
-            foreground=[("selected", FG)],
-        )
+        style.configure("HMI.Treeview", background=SURFACE_HEADER, foreground=FG, fieldbackground=SURFACE_HEADER, borderwidth=0, rowheight=23, font=(FONT_UI, 9))
+        style.configure("HMI.Treeview.Heading", background=SURFACE_ALT, foreground=ACCENT, borderwidth=0, relief="flat", font=(FONT_UI, 9, "bold"), padding=(8, 4))
+        style.map("HMI.Treeview", background=[("selected", "#1e3a5f")], foreground=[("selected", FG)])
 
         wrap = tk.Frame(card, bg=SURFACE_HEADER, highlightthickness=1, highlightbackground=BORDER)
         wrap.pack(fill="both", expand=True)
 
         cols = ("#", "Time", "Item", "Station", "Reason")
-        self._tree = ttk.Treeview(
-            wrap, columns=cols, show="headings",
-            style="HMI.Treeview", height=5,
-        )
-        widths  = (48, 86, 150, 180, 420)
-        anchors = ("center", "center", "w", "w", "w")
-        for col, w, anc in zip(cols, widths, anchors):
+        self._tree = ttk.Treeview(wrap, columns=cols, show="headings", style="HMI.Treeview", height=4)
+        for col, w, anc in zip(cols, (48, 86, 150, 180, 420), ("center", "center", "w", "w", "w")):
             self._tree.heading(col, text=col, anchor=anc)
             self._tree.column(col, width=w, minwidth=w, anchor=anc)
-
-        self._tree.tag_configure("odd",  background=SURFACE_HEADER)
+        self._tree.tag_configure("odd", background=SURFACE_HEADER)
         self._tree.tag_configure("even", background="#172236")
 
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self._tree.yview)
@@ -877,17 +1041,15 @@ class HMI(tk.Tk):
         self._empty_log = tk.Label(
             wrap,
             text="No rejections recorded yet — all inspected parts and boards passed.",
-            bg=SURFACE_HEADER, fg=FG_MUTED,
-            font=(FONT_UI, 9, "italic"),
+            bg=SURFACE_HEADER, fg=FG_MUTED, font=(FONT_UI, 9, "italic"),
         )
-        self._empty_log.place(relx=0.49, rely=0.55, anchor="center")
+        self._empty_log.place(relx=0.49, rely=0.58, anchor="center")
 
     # ------------------------------------------------------------------
-    # Pipeline & visual state helpers
+    # Pipeline & KPI state helpers
     # ------------------------------------------------------------------
 
     def _default_box_style(self, stage: str) -> tuple[str, str, float, str]:
-        """Return (fill, outline, width, text_color) for an inactive stage."""
         if stage.startswith("bin_"):
             name = stage[4:]
             if self._bin_counts.get(name, 0) > 0:
@@ -904,26 +1066,20 @@ class HMI(tk.Tk):
         self._pipe_canvas.itemconfig(poly, fill=fill, outline=outline, width=width)
         self._pipe_canvas.itemconfig(txt, fill=fg)
 
-    def _highlight_stage(
-        self, stage: str, component: str, detail: str, outcome: str
-    ) -> None:
+    def _highlight_stage(self, stage: str, component: str, detail: str, outcome: str) -> None:
         if self._active_stage and self._active_stage != stage:
             self._restore_stage(self._active_stage)
-
         self._active_stage = stage
         if stage in self._stage_items:
             poly, txt = self._stage_items[stage]
             if outcome == "reject":
-                fill = RED
-                fg   = COMP_CONTRAST["reject"]
-                outl = "#fca5a5"
+                fill, fg, outl = RED, COMP_CONTRAST["reject"], "#fca5a5"
             else:
                 fill = COMP_COLORS.get(component, ACCENT)
                 fg   = COMP_CONTRAST.get(component, "#0f172a")
                 outl = FG
             self._pipe_canvas.itemconfig(poly, fill=fill, outline=outl, width=2.2)
             self._pipe_canvas.itemconfig(txt, fill=fg)
-
         if detail:
             self._step_var.set(detail)
             stripe = RED if outcome == "reject" else COMP_COLORS.get(component, ACCENT)
@@ -933,9 +1089,8 @@ class HMI(tk.Tk):
     def _update_bins(self, bins: dict[str, int]) -> None:
         self._bin_counts = dict(bins)
         for name, count in self._bin_counts.items():
-            tid = self._bin_texts[name]
             label = f"Bin · {count}\nready" if count > 0 else "Bin · 0\nempty"
-            self._pipe_canvas.itemconfig(tid, text=label)
+            self._pipe_canvas.itemconfig(self._bin_texts[name], text=label)
             key = f"bin_{name}"
             if self._active_stage != key:
                 self._restore_stage(key)
@@ -944,6 +1099,11 @@ class HMI(tk.Tk):
         self._active_stage = None
         for key in self._stage_items:
             self._restore_stage(key)
+
+    def _current_yield_pct(self) -> float:
+        total_rej = self._n_part_rej + self._n_board_rej
+        total_qc  = self._n_passed_qc + total_rej
+        return round((self._n_passed_qc / total_qc) * 100.0, 1) if total_qc else 100.0
 
     def _update_yield_metrics(self) -> None:
         total_rej = self._n_part_rej + self._n_board_rej
@@ -959,7 +1119,7 @@ class HMI(tk.Tk):
             self._yield_sub_var.set(f"{self._n_passed_qc} / {total_qc} QC checks passed")
 
     # ------------------------------------------------------------------
-    # Controls
+    # Controls & Work Orders
     # ------------------------------------------------------------------
 
     def _set_speed(self, mult: float) -> None:
@@ -990,7 +1150,7 @@ class HMI(tk.Tk):
 
         self._tree.delete(*self._tree.get_children())
         self._log_count_var.set("0 entries")
-        self._empty_log.place(relx=0.49, rely=0.55, anchor="center")
+        self._empty_log.place(relx=0.49, rely=0.58, anchor="center")
 
     def _open_add_work_order_dialog(self) -> None:
         next_num = max((w.order_number for w in self._orders), default=0) + 1
@@ -1050,8 +1210,9 @@ class HMI(tk.Tk):
     def _launch_next_order(self) -> None:
         if not self._pending_orders:
             self._current_wo = None
+            self._machine_state = "Standby"
             self._reset_pipeline()
-            self._btn_start.config(state="normal")
+            self._update_start_btn()
             self._btn_reset.config(state="normal")
             self._btn_clear_wo.config(state="normal" if self._orders else "disabled")
             self._btn_stop.config(state="disabled")
@@ -1085,6 +1246,9 @@ class HMI(tk.Tk):
     def _start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        if self._thermal_fault or self._current_temp < TEMP_MIN_FAULT:
+            return
+
         self._clear_run_state()
         self._status_var.set("RUNNING")
         self._status_dot.config(fg=GREEN)
@@ -1092,6 +1256,24 @@ class HMI(tk.Tk):
         self._step_label.config(fg=FG)
         self._step_var.set("Starting skateboard production line...")
 
+        self._thermal_fault = False
+        self._temp_var.set(f"{self._current_temp:.1f} °C")
+        self._heater_var.set("60.0 %")
+        self._heater_hw_var.set("HEATER OK")
+        self._pid_var.set("PID ACTIVE")
+        self._temp_label.config(fg=GREEN)
+        self._heater_label.config(fg=ACCENT)
+        self._heater_hw_label.config(fg=GREEN)
+        self._pid_label.config(fg=GREEN)
+        self._alarm_var.set("THERMAL STATUS: OK")
+        self._alarm_bar.config(bg=SURFACE_HEADER)
+        self._alarm_label.config(bg=SURFACE_HEADER, fg=GREEN)
+        self._reset_btn.config(state="disabled")
+
+        self._heater_enabled.set()
+        self._heater_btn.config(text="● HEATER ON", bg=GREEN, fg="#06210f", activebackground=GREEN_HOVER)
+
+        self._machine_state = "Productive"
         self._stop_event.clear()
         random.seed(42)
 
@@ -1118,11 +1300,50 @@ class HMI(tk.Tk):
             self._thread = threading.Thread(target=line.run_until_stopped, daemon=True)
             self._thread.start()
 
-    def _stop(self) -> None:
+        if self._thermal_thread is None or not self._thermal_thread.is_alive():
+            self._thermal_stop_event.clear()
+            self._thermal_thread = ThermalController(
+                self._q, self._thermal_stop_event, self._heater_enabled
+            )
+            self._thermal_thread.start()
+
+    def _stop_line_only(self) -> None:
         self._stop_event.set()
+        self._btn_stop.config(state="disabled")
+
+    def _stop_all(self) -> None:
+        self._machine_state = "Standby"
+        self._stop_event.set()
+        self._thermal_stop_event.set()
         self._btn_stop.config(state="disabled")
         self._status_var.set("STOPPING...")
         self._status_dot.config(fg=AMBER)
+
+    def _update_start_btn(self) -> None:
+        prod_running = self._thread is not None and self._thread.is_alive()
+        if not prod_running and not self._thermal_fault and self._current_temp >= TEMP_MIN_FAULT:
+            self._btn_start.config(state="normal")
+        else:
+            self._btn_start.config(state="disabled")
+
+    def _toggle_heater(self) -> None:
+        if self._heater_enabled.is_set():
+            self._heater_enabled.clear()
+            self._heater_btn.config(text="■ HEATER OFF", bg=RED, fg="#ffffff", activebackground=RED_HOVER)
+        else:
+            self._heater_enabled.set()
+            self._heater_btn.config(text="● HEATER ON", bg=GREEN, fg="#06210f", activebackground=GREEN_HOVER)
+
+    def _reset_alarm(self) -> None:
+        self._thermal_fault = False
+        self._machine_state = "Standby"
+        self._alarm_var.set("THERMAL STATUS: OK")
+        self._alarm_bar.config(bg=SURFACE_HEADER)
+        self._alarm_label.config(bg=SURFACE_HEADER, fg=GREEN)
+        self._reset_btn.config(state="disabled")
+        self._status_var.set("IDLE")
+        self._status_dot.config(fg=AMBER)
+        self._update_start_btn()
 
     def _reset_all(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -1142,11 +1363,92 @@ class HMI(tk.Tk):
         self._banner_stripe.config(bg=ACCENT)
         self._step_label.config(fg=FG)
         self._step_var.set(
-            "Ready — Press Start to watch parts get made, inspected, binned, assembled, and shipped."
+            "Ready — Press Start to watch parts get made, inspected, binned, pressed, assembled, and shipped."
         )
 
+    # ------------------------------------------------------------------
+    # Thermal event handlers
+    # ------------------------------------------------------------------
+
+    def _handle_temp_event(self, evt: dict) -> None:
+        temp      = evt["temp"]
+        heater    = evt["heater"]
+        fault     = evt["fault"]
+        manual_on = evt.get("manual_on", True)
+
+        self._current_temp = temp
+        self._temp_var.set(f"{temp:.1f} °C")
+        self._heater_var.set(f"{heater:.1f} %")
+        self._update_start_btn()
+
+        total_rej = self._n_part_rej + self._n_board_rej
+        self._influx.push({
+            "temperature":   temp,
+            "heater_output": heater,
+            "manual_on":     manual_on,
+            "fault":         fault,
+            "parts_total":   self._n_assembled,
+            "rejects":       total_rej,
+            "yield_pct":     self._current_yield_pct(),
+            "state":         self._machine_state,
+        })
+
+        if fault:
+            self._temp_label.config(fg=RED)
+            self._heater_label.config(fg=RED)
+            self._heater_hw_var.set("OFFLINE")
+            self._heater_hw_label.config(fg=RED)
+            self._pid_var.set("FAULT")
+            self._pid_label.config(fg=RED)
+        elif not manual_on:
+            color = RED if temp < TEMP_SETPOINT - 5 else AMBER
+            self._temp_label.config(fg=color)
+            self._heater_label.config(fg=FG_DIM)
+            self._heater_hw_var.set("HEATER OFF")
+            self._heater_hw_label.config(fg=AMBER)
+            self._pid_var.set("STANDBY")
+            self._pid_label.config(fg=AMBER)
+        elif abs(temp - TEMP_SETPOINT) <= 2.0:
+            self._temp_label.config(fg=GREEN)
+            self._heater_label.config(fg=ACCENT)
+            self._heater_hw_var.set("HEATER OK")
+            self._heater_hw_label.config(fg=GREEN)
+            self._pid_var.set("PID ACTIVE")
+            self._pid_label.config(fg=GREEN)
+        else:
+            self._temp_label.config(fg=AMBER)
+            self._heater_label.config(fg=AMBER)
+            self._heater_hw_var.set("HEATER OK")
+            self._heater_hw_label.config(fg=AMBER)
+            self._pid_var.set("ADJUSTING")
+            self._pid_label.config(fg=AMBER)
+
+    def _handle_fault_event(self, evt: dict) -> None:
+        temp = evt["temp"]
+        self._thermal_fault = True
+        self._machine_state = "Fault"
+        self._alarm_var.set(
+            f"⚠ ALARM — PRESS TEMP TOO LOW: {temp:.1f} °C (< {TEMP_MIN_FAULT:.0f} °C) — Turn heater ON"
+        )
+        self._alarm_bar.config(bg=RED)
+        self._alarm_label.config(bg=RED, fg="#ffffff")
+        self._status_var.set("FAULT — TEMP LOW")
+        self._status_dot.config(fg=RED)
+        self._stop_line_only()
+
+    def _handle_recovered_event(self) -> None:
+        self._alarm_var.set(
+            f"⚠ ALARM ACTIVE — Temp recovered >= {TEMP_MIN_FAULT:.0f} °C — press RESET ALARM"
+        )
+        self._reset_btn.config(state="normal")
+        self._status_var.set("RECOVERED — RESET ALARM")
+        self._status_dot.config(fg=AMBER)
+
+    # ------------------------------------------------------------------
+    # PDF Report export
+    # ------------------------------------------------------------------
+
     def export_report_pdf(self, output_path: str) -> str:
-        """Generate an overall production PDF report from current session state."""
         total_rej = self._n_part_rej + self._n_board_rej
         total_qc = self._n_passed_qc + total_rej
         pass_rate = round((self._n_passed_qc / total_qc) * 100.0, 1) if total_qc else 0.0
@@ -1156,7 +1458,7 @@ class HMI(tk.Tk):
             if w.order_number in self._order_progress
         ]
         summary = {
-            "line_status":    self._status_var.get(),
+            "line_status":    f"{self._status_var.get()} (Press Temp: {self._current_temp:.1f} °C)",
             "total_produced": self._n_assembled,
             "total_rejected": total_rej,
             "part_rejects":   self._n_part_rej,
@@ -1184,13 +1486,9 @@ class HMI(tk.Tk):
         try:
             self.export_report_pdf(path)
         except Exception as exc:
-            messagebox.showerror(
-                "PDF Export Failed", f"Could not generate PDF report:\n{exc}", parent=self
-            )
+            messagebox.showerror("PDF Export Failed", f"Could not generate PDF report:\n{exc}", parent=self)
             return
-        messagebox.showinfo(
-            "Report Saved", f"Overall production report saved to:\n{path}", parent=self
-        )
+        messagebox.showinfo("Report Saved", f"Overall production report saved to:\n{path}", parent=self)
 
     # ------------------------------------------------------------------
     # Event pump (UI thread, every 40 ms)
@@ -1203,7 +1501,7 @@ class HMI(tk.Tk):
                 t = evt["type"]
                 if t == EVT_ASSEMBLED:
                     self._n_assembled += 1
-                    self._n_passed_qc += 1  # final QC passed for shipped board
+                    self._n_passed_qc += 1
                     self._assembled_var.set(str(self._n_assembled))
                     ord_num = evt.get("order_number", 0)
                     if ord_num and ord_num in self._order_progress:
@@ -1240,7 +1538,6 @@ class HMI(tk.Tk):
                     )
                     self._update_yield_metrics()
                 elif t == EVT_BINS:
-                    # Each component entering a bin passed Part QC
                     prev_total = sum(self._bin_counts.values())
                     new_total  = sum(evt["bins"].values())
                     if new_total > prev_total:
@@ -1274,18 +1571,10 @@ class HMI(tk.Tk):
                     tag = "even" if total_rej % 2 == 0 else "odd"
                     self._tree.insert(
                         "", "end",
-                        values=(
-                            total_rej,
-                            now_str,
-                            evt["item"],
-                            evt["station"],
-                            evt["reason"],
-                        ),
+                        values=(total_rej, now_str, evt["item"], evt["station"], evt["reason"]),
                         tags=(tag,),
                     )
-                    self._log_count_var.set(
-                        f"{total_rej} {'entry' if total_rej == 1 else 'entries'}"
-                    )
+                    self._log_count_var.set(f"{total_rej} {'entry' if total_rej == 1 else 'entries'}")
                     self._tree.yview_moveto(1.0)
                 elif t == EVT_STAGE:
                     self._highlight_stage(
@@ -1295,10 +1584,11 @@ class HMI(tk.Tk):
                         evt.get("outcome", "active"),
                     )
                 elif t == EVT_STATUS:
-                    self._status_var.set(evt["msg"])
-                    self._status_dot.config(
-                        fg=GREEN if evt.get("state") == "running" else AMBER
-                    )
+                    if not self._thermal_fault:
+                        self._status_var.set(evt["msg"])
+                        self._status_dot.config(
+                            fg=GREEN if evt.get("state") == "running" else AMBER
+                        )
                 elif t == EVT_STOPPED:
                     if self._current_wo is not None:
                         ord_num = evt.get("order_number", 0)
@@ -1311,29 +1601,35 @@ class HMI(tk.Tk):
                             self._order_progress[ord_num].status = LineStatus.STOPPED
                         self._current_wo = None
                         self._refresh_wo_bar()
+                    self._machine_state = "Fault" if self._thermal_fault else "Standby"
                     self._reset_pipeline()
-                    self._btn_start.config(state="normal")
+                    self._update_start_btn()
                     self._btn_reset.config(state="normal")
                     self._btn_clear_wo.config(state="normal" if self._orders else "disabled")
                     self._btn_stop.config(state="disabled")
-                    self._banner_stripe.config(bg=AMBER)
+                    self._banner_stripe.config(bg=RED if self._thermal_fault else AMBER)
                     self._step_label.config(fg=FG)
                     unit = "board" if self._n_assembled == 1 else "boards"
                     rej_total = self._n_part_rej + self._n_board_rej
                     rej_unit = "item" if rej_total == 1 else "items"
                     self._step_var.set(
                         f"Production stopped — {self._n_assembled} {unit} shipped, "
-                        f"{rej_total} {rej_unit} rejected. "
-                        "Press Start to run again or Reset to clear."
+                        f"{rej_total} {rej_unit} rejected."
+                    )
+                elif t == EVT_TEMP:
+                    self._handle_temp_event(evt)
+                elif t == EVT_FAULT:
+                    self._handle_fault_event(evt)
+                elif t == EVT_RECOVERED:
+                    self._handle_recovered_event()
+                elif t == EVT_HEATER_TRIPPED:
+                    self._heater_btn.config(
+                        text="■ HEATER OFF", bg=RED, fg="#ffffff", activebackground=RED_HOVER
                     )
         except queue.Empty:
             pass
         self._poll_id = self.after(40, self._poll)
 
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     HMI().mainloop()

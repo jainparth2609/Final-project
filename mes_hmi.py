@@ -36,6 +36,7 @@ from typing import Callable, List
 
 sys.path.insert(0, os.path.dirname(__file__))
 from mes import LineStatus, MES
+from hmi import InfluxDBWriter
 from prod import BoardType, ProductionLine, Skateboard
 from report_pdf import generate_mes_report_pdf
 from work_orders import (
@@ -702,6 +703,8 @@ class MesHMI(tk.Tk):
         self._stop_event: threading.Event = threading.Event()
         self._thread: threading.Thread | None = None
         self._speed_mult: float = 1.0
+        self._influx = InfluxDBWriter(line_tag="skateboard-mes")
+        self._influx.start()
 
         self._bin_counts = {n: 0 for n in COMPONENT_NAMES}
         self._active_stage: str | None = None
@@ -719,6 +722,7 @@ class MesHMI(tk.Tk):
 
     def destroy(self) -> None:
         self._stop_event.set()
+        self._influx.stop()
         if self._poll_id is not None:
             try:
                 self.after_cancel(self._poll_id)
@@ -1202,6 +1206,19 @@ class MesHMI(tk.Tk):
             else:
                 btn.config(bg=SURFACE_ALT, fg=FG_DIM, activebackground=BORDER_BRIGHT)
 
+    def _push_telemetry(self, state: str = "Standby") -> None:
+        snap = self._mes.snapshot()
+        self._influx.push({
+            "temperature":   65.0,
+            "heater_output": 60.0,
+            "manual_on":     True,
+            "fault":         False,
+            "parts_total":   snap["total_produced"],
+            "rejects":       snap["total_rejected"],
+            "yield_pct":     snap["qc_pass_rate"] if snap["total_qc"] else 100.0,
+            "state":         state,
+        })
+
     def _refresh_overall_kpis(self) -> None:
         snap = self._mes.snapshot()
         self._n_shipped_session = snap["total_produced"]
@@ -1490,6 +1507,7 @@ class MesHMI(tk.Tk):
                         )
                     self._insert_genealogy(evt["board"])
                     self._refresh_overall_kpis()
+                    self._push_telemetry("Productive")
                 elif t == EVT_REJECTED:
                     if is_current:
                         d = self._mes.data(order_number)
@@ -1514,6 +1532,7 @@ class MesHMI(tk.Tk):
                     )
                     self._tree.yview_moveto(1.0)
                     self._refresh_overall_kpis()
+                    self._push_telemetry("Productive")
                 elif t == EVT_STOPPED:
                     self._on_order_stopped(order_number)
         except queue.Empty:
