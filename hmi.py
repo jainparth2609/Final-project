@@ -27,11 +27,14 @@ import sys
 import threading
 import tkinter as tk
 from datetime import datetime
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 sys.path.insert(0, os.path.dirname(__file__))
-from prod import ProductionLine
+from mes import LineData, LineStatus
+from prod import BoardType, ProductionLine, Skateboard
+from report_pdf import generate_hmi_report_pdf
+from work_orders import AddWorkOrderDialog, WorkOrder
 
 # ---------------------------------------------------------------------------
 # Theme & colour palette
@@ -156,11 +159,26 @@ class InstrumentedLine(ProductionLine):
         event_queue: queue.Queue,
         stop_event: threading.Event,
         get_delay: Callable[[], float] | None = None,
+        work_order: WorkOrder | None = None,
     ) -> None:
-        super().__init__()
+        if work_order is not None:
+            super().__init__(
+                board_type=BoardType.STANDARD,
+                order_number=work_order.order_number,
+                order_name=work_order.name,
+                part_variants=work_order.parts,
+                defect_multipliers=work_order.multipliers(),
+            )
+            self._target: int | None = work_order.quantity
+        else:
+            super().__init__()
+            self._target = None
         self._q         = event_queue
         self._stop      = stop_event
         self._get_delay = get_delay or (lambda: STEP_DELAY)
+
+    def _prefix(self) -> str:
+        return f"Order #{self.order_number} ({self.order_name}) · " if self.order_number else ""
 
     def _wait_step(self, factor: float = 1.0) -> bool:
         """Sleep for one step while staying immediately interruptible by stop."""
@@ -204,14 +222,14 @@ class InstrumentedLine(ProductionLine):
                 if not self._stage(
                     f"make_{name}",
                     name,
-                    f"Step 1 · Make {label} — Creating {label} #{raw.serial}...",
+                    f"{self._prefix()}Step 1 · Make {label} — Creating {label} #{raw.serial}...",
                 ):
                     return
 
                 if not self._stage(
                     f"qc_{name}",
                     name,
-                    f"Step 2 · Part QC — Inspecting {label} #{raw.serial} for defects...",
+                    f"{self._prefix()}Step 2 · Part QC — Inspecting {label} #{raw.serial} for defects...",
                 ):
                     return
 
@@ -219,11 +237,13 @@ class InstrumentedLine(ProductionLine):
                 if inspected is None:
                     reason = raw.defect_reason or f"Defective {name} failed part inspection"
                     self._q.put({
-                        "type":    EVT_REJECTED,
-                        "kind":    "part",
-                        "item":    f"{label} #{raw.serial}",
-                        "station": f"Part QC · {label}",
-                        "reason":  reason,
+                        "type":         EVT_REJECTED,
+                        "kind":         "part",
+                        "order_number": self.order_number,
+                        "order_name":   self.order_name if self.order_number else "Standard Run",
+                        "item":         f"{label} #{raw.serial}",
+                        "station":      f"Part QC · {label}",
+                        "reason":       reason,
                     })
                     if not self._stage(
                         f"qc_{name}",
@@ -250,13 +270,15 @@ class InstrumentedLine(ProductionLine):
 
         parts = {n: self.bins[n].popleft() for n in self.COMPONENT_NAMES}
         self._emit_bins()
-        board = self.assembly.process(parts)
+        board = self.assembly.process(
+            parts, self.board_type, self.order_number, self.order_name
+        )
 
         if not self._stage(
             "assembly",
             "skateboard",
             (
-                f"Step 4 · Assembly — Combining Deck #{parts['deck'].serial}, "
+                f"{self._prefix()}Step 4 · Assembly — Combining Deck #{parts['deck'].serial}, "
                 f"Trucks #{parts['trucks'].serial}, Wheels #{parts['wheels'].serial}, "
                 f"Bearings #{parts['bearings'].serial} into Skateboard #{board.serial}..."
             ),
@@ -266,7 +288,7 @@ class InstrumentedLine(ProductionLine):
         if not self._stage(
             "final_qc",
             "skateboard",
-            f"Step 5 · Final QC — Inspecting assembled Skateboard #{board.serial}...",
+            f"{self._prefix()}Step 5 · Final QC — Inspecting assembled Skateboard #{board.serial}...",
         ):
             return None
 
@@ -274,11 +296,13 @@ class InstrumentedLine(ProductionLine):
         if board_ok is None:
             reason = board.defect_reason or "Assembly defect detected during final inspection"
             self._q.put({
-                "type":    EVT_REJECTED,
-                "kind":    "board",
-                "item":    f"Skateboard #{board.serial}",
-                "station": "Final QC",
-                "reason":  reason,
+                "type":         EVT_REJECTED,
+                "kind":         "board",
+                "order_number": self.order_number,
+                "order_name":   self.order_name if self.order_number else "Standard Run",
+                "item":         f"Skateboard #{board.serial}",
+                "station":      "Final QC",
+                "reason":       reason,
             })
             self._stage(
                 "final_qc",
@@ -297,30 +321,46 @@ class InstrumentedLine(ProductionLine):
             return None
 
         result = self.packaging.process(board_ok)
-        self._q.put({"type": EVT_ASSEMBLED, "serial": result.serial})
+        self._q.put({
+            "type":         EVT_ASSEMBLED,
+            "serial":       result.serial,
+            "board":        result,
+            "order_number": self.order_number,
+        })
 
         self._stage(
             "shipped",
             "skateboard",
-            f"Step 7 · Shipped — Skateboard #{result.serial} completed and shipped!",
+            f"{self._prefix()}Step 7 · Shipped — Skateboard #{result.serial} completed and shipped!",
         )
         return result
 
     def run_until_stopped(self) -> None:
-        self._q.put({"type": EVT_STATUS, "state": "running", "msg": "RUNNING"})
-        while not self._stop.is_set():
+        msg = f"RUNNING #{self.order_number}" if self.order_number else "RUNNING"
+        self._q.put({"type": EVT_STATUS, "state": "running", "msg": msg})
+        while not self._stop.is_set() and (self._target is None or len(self.shipped) < self._target):
             self._refill_bins()
             if self._stop.is_set():
                 break
             board = self._assemble_one()
             if board is not None:
                 self.shipped.append(board)
+        completed = self._target is not None and len(self.shipped) >= self._target
+        status_msg = (
+            f"DONE #{self.order_number} · {len(self.shipped)}/{self._target}"
+            if completed
+            else f"STOPPED · {len(self.shipped)} shipped"
+        )
         self._q.put({
             "type":  EVT_STATUS,
-            "state": "stopped",
-            "msg":   f"STOPPED · {len(self.shipped)} shipped",
+            "state": "running" if completed else "stopped",
+            "msg":   status_msg,
         })
-        self._q.put({"type": EVT_STOPPED})
+        self._q.put({
+            "type":         EVT_STOPPED,
+            "completed":    completed,
+            "order_number": self.order_number,
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -334,8 +374,8 @@ class HMI(tk.Tk):
         super().__init__()
         self.title("Skateboard Production Line — Operator HMI")
         self.configure(bg=BG)
-        self.geometry("1060x800")
-        self.minsize(980, 680)
+        self.geometry("1075x860")
+        self.minsize(1020, 740)
 
         self._q            : queue.Queue             = queue.Queue()
         self._stop_event   : threading.Event         = threading.Event()
@@ -347,15 +387,33 @@ class HMI(tk.Tk):
         self._n_board_rej  = 0
         self._n_passed_qc  = 0
         self._bin_counts   = {n: 0 for n in ProductionLine.COMPONENT_NAMES}
+        self._reject_records: list[dict] = []
+        self._shipped_records: list[dict] = []
+
+        self._orders: list[WorkOrder] = []
+        self._pending_orders: list[WorkOrder] = []
+        self._current_wo: WorkOrder | None = None
+        self._order_progress: dict[int, LineData] = {}
 
         self._active_stage : str | None              = None
         self._stage_items  : dict[str, tuple]        = {}
         self._bin_texts    : dict[str, int]          = {}
         self._ship_text_id : int                     = 0
         self._speed_btns   : dict[float, tk.Button]  = {}
+        self._poll_id      : str | None              = None
 
         self._build_ui()
         self._poll()
+
+    def destroy(self) -> None:
+        self._stop_event.set()
+        if self._poll_id is not None:
+            try:
+                self.after_cancel(self._poll_id)
+            except tk.TclError:
+                pass
+            self._poll_id = None
+        super().destroy()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -367,6 +425,7 @@ class HMI(tk.Tk):
 
         self._build_header(shell)
         self._build_metrics_and_controls(shell)
+        self._build_work_order_bar(shell)
         self._build_pipeline_section(shell)
         self._build_rejection_log(shell)
 
@@ -395,11 +454,23 @@ class HMI(tk.Tk):
             font=(FONT_UI, 9),
         ).pack(anchor="w", pady=(1, 0))
 
+        right = tk.Frame(hdr, bg=BG)
+        right.pack(side="right", anchor="ne", pady=4)
+
+        tk.Button(
+            right, text="📄  Download PDF Report",
+            command=self._download_pdf_report,
+            bg="#6366f1", fg="#ffffff",
+            activebackground="#4f46e5", activeforeground="#ffffff",
+            font=(FONT_UI, 9, "bold"),
+            padx=11, pady=6, relief="flat", cursor="hand2",
+        ).pack(side="left", padx=(0, 8))
+
         badge = tk.Frame(
-            hdr, bg=SURFACE, padx=14, pady=8,
+            right, bg=SURFACE, padx=14, pady=7,
             highlightthickness=1, highlightbackground=BORDER,
         )
-        badge.pack(side="right", anchor="ne", pady=4)
+        badge.pack(side="left")
         self._status_dot = tk.Label(
             badge, text="●", bg=SURFACE, fg=AMBER,
             font=(FONT_UI, 11, "bold"),
@@ -539,6 +610,43 @@ class HMI(tk.Tk):
             font=(FONT_UI, 8),
         ).pack(anchor="w")
         return card
+
+    def _build_work_order_bar(self, parent: tk.Frame) -> None:
+        bar = tk.Frame(
+            parent, bg=SURFACE, padx=12, pady=7,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        bar.pack(fill="x", pady=(0, 10))
+
+        self._btn_add_wo = tk.Button(
+            bar, text="+  Add Work Order",
+            command=self._open_add_work_order_dialog,
+            bg=GREEN, fg="#06210f",
+            activebackground=GREEN_HOVER, activeforeground="#ffffff",
+            font=(FONT_UI, 9, "bold"),
+            padx=10, pady=3, relief="flat", cursor="hand2",
+        )
+        self._btn_add_wo.pack(side="left", padx=(0, 8))
+
+        self._btn_clear_wo = tk.Button(
+            bar, text="Clear Orders",
+            command=self._clear_orders,
+            bg=SURFACE_ALT, fg=FG_DIM,
+            activebackground=BORDER_BRIGHT, activeforeground=FG,
+            disabledforeground=FG_MUTED,
+            font=(FONT_UI, 8, "bold"),
+            padx=9, pady=3, relief="flat", cursor="hand2",
+            state="disabled",
+        )
+        self._btn_clear_wo.pack(side="left", padx=(0, 12))
+
+        self._wo_bar_var = tk.StringVar(
+            value="Mode: Continuous run (until Stop) — click '+ Add Work Order' to queue specific batches"
+        )
+        tk.Label(
+            bar, textvariable=self._wo_bar_var,
+            bg=SURFACE, fg=FG_DIM, font=(FONT_UI, 9), anchor="w",
+        ).pack(side="left", fill="x", expand=True)
 
     def _build_pipeline_section(self, parent: tk.Frame) -> None:
         card = tk.Frame(
@@ -871,6 +979,8 @@ class HMI(tk.Tk):
         self._n_board_rej = 0
         self._n_passed_qc = 0
         self._bin_counts  = {n: 0 for n in ProductionLine.COMPONENT_NAMES}
+        self._reject_records.clear()
+        self._shipped_records.clear()
 
         self._assembled_var.set("0")
         self._update_yield_metrics()
@@ -881,6 +991,96 @@ class HMI(tk.Tk):
         self._tree.delete(*self._tree.get_children())
         self._log_count_var.set("0 entries")
         self._empty_log.place(relx=0.49, rely=0.55, anchor="center")
+
+    def _open_add_work_order_dialog(self) -> None:
+        next_num = max((w.order_number for w in self._orders), default=0) + 1
+        AddWorkOrderDialog(self, next_num, self.add_work_order)
+
+    def add_work_order(self, wo: WorkOrder) -> None:
+        """Append a work order to the queue so Start runs queued batches."""
+        self._orders.append(wo)
+        self._pending_orders.append(wo)
+        self._order_progress[wo.order_number] = LineData(
+            order_number=wo.order_number,
+            name=wo.name,
+            target=wo.quantity,
+            parts=dict(wo.parts),
+        )
+        self._refresh_wo_bar()
+        if not (self._thread and self._thread.is_alive()):
+            self._btn_clear_wo.config(state="normal")
+            self._banner_stripe.config(bg=ACCENT)
+            self._step_label.config(fg=FG)
+            self._step_var.set(
+                f"Added Work Order #{wo.order_number} ({wo.name}, qty {wo.quantity}) — press Start to run queue."
+            )
+
+    def _clear_orders(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._orders.clear()
+        self._pending_orders.clear()
+        self._order_progress.clear()
+        self._current_wo = None
+        self._btn_clear_wo.config(state="disabled")
+        self._refresh_wo_bar()
+
+    def _refresh_wo_bar(self) -> None:
+        if not self._orders:
+            self._wo_bar_var.set(
+                "Mode: Continuous run (until Stop) — click '+ Add Work Order' to queue specific batches"
+            )
+            return
+        parts: list[str] = []
+        if self._current_wo is not None:
+            d = self._order_progress.get(self._current_wo.order_number)
+            prog = f"{d.produced}/{d.target}" if d else f"0/{self._current_wo.quantity}"
+            parts.append(f"Active: #{self._current_wo.order_number} {self._current_wo.name} ({prog})")
+        if self._pending_orders:
+            queued = ", ".join(f"#{w.order_number} {w.name} ({w.quantity})" for w in self._pending_orders)
+            parts.append(f"Queued: {queued}")
+        elif self._current_wo is None:
+            done_summary = ", ".join(
+                f"#{w.order_number} {w.name} ({self._order_progress[w.order_number].produced}/{w.quantity})"
+                for w in self._orders
+            )
+            parts.append(f"Orders: {done_summary}")
+        self._wo_bar_var.set("   |   ".join(parts))
+
+    def _launch_next_order(self) -> None:
+        if not self._pending_orders:
+            self._current_wo = None
+            self._reset_pipeline()
+            self._btn_start.config(state="normal")
+            self._btn_reset.config(state="normal")
+            self._btn_clear_wo.config(state="normal" if self._orders else "disabled")
+            self._btn_stop.config(state="disabled")
+            self._status_var.set(f"DONE · {self._n_assembled} shipped")
+            self._status_dot.config(fg=GREEN)
+            self._banner_stripe.config(bg=GREEN)
+            self._step_label.config(fg=FG)
+            self._step_var.set(
+                f"All queued work orders complete — {self._n_assembled} skateboards shipped!"
+            )
+            self._refresh_wo_bar()
+            return
+
+        wo = self._pending_orders.pop(0)
+        self._current_wo = wo
+        d = self._order_progress[wo.order_number]
+        d.produced = 0
+        d.rejected = 0
+        d.status = LineStatus.RUNNING
+        self._refresh_wo_bar()
+
+        line = InstrumentedLine(
+            self._q,
+            self._stop_event,
+            get_delay=lambda: STEP_DELAY / self._speed_mult,
+            work_order=wo,
+        )
+        self._thread = threading.Thread(target=line.run_until_stopped, daemon=True)
+        self._thread.start()
 
     def _start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -894,17 +1094,29 @@ class HMI(tk.Tk):
 
         self._stop_event.clear()
         random.seed(42)
-        line = InstrumentedLine(
-            self._q,
-            self._stop_event,
-            get_delay=lambda: STEP_DELAY / self._speed_mult,
-        )
-        self._thread = threading.Thread(target=line.run_until_stopped, daemon=True)
-        self._thread.start()
 
         self._btn_start.config(state="disabled")
         self._btn_reset.config(state="disabled")
+        self._btn_clear_wo.config(state="disabled")
         self._btn_stop.config(state="normal")
+
+        if self._orders:
+            for wo in self._orders:
+                d = self._order_progress[wo.order_number]
+                d.produced = 0
+                d.rejected = 0
+                d.status = LineStatus.IDLE
+            self._pending_orders = list(self._orders)
+            self._launch_next_order()
+        else:
+            self._current_wo = None
+            line = InstrumentedLine(
+                self._q,
+                self._stop_event,
+                get_delay=lambda: STEP_DELAY / self._speed_mult,
+            )
+            self._thread = threading.Thread(target=line.run_until_stopped, daemon=True)
+            self._thread.start()
 
     def _stop(self) -> None:
         self._stop_event.set()
@@ -916,12 +1128,68 @@ class HMI(tk.Tk):
         if self._thread and self._thread.is_alive():
             return
         self._clear_run_state()
+        self._current_wo = None
+        if self._orders:
+            for wo in self._orders:
+                d = self._order_progress[wo.order_number]
+                d.produced = 0
+                d.rejected = 0
+                d.status = LineStatus.IDLE
+            self._pending_orders = list(self._orders)
+        self._refresh_wo_bar()
         self._status_var.set("IDLE")
         self._status_dot.config(fg=AMBER)
         self._banner_stripe.config(bg=ACCENT)
         self._step_label.config(fg=FG)
         self._step_var.set(
             "Ready — Press Start to watch parts get made, inspected, binned, assembled, and shipped."
+        )
+
+    def export_report_pdf(self, output_path: str) -> str:
+        """Generate an overall production PDF report from current session state."""
+        total_rej = self._n_part_rej + self._n_board_rej
+        total_qc = self._n_passed_qc + total_rej
+        pass_rate = round((self._n_passed_qc / total_qc) * 100.0, 1) if total_qc else 0.0
+        orders = [
+            self._order_progress[w.order_number]
+            for w in self._orders
+            if w.order_number in self._order_progress
+        ]
+        summary = {
+            "line_status":    self._status_var.get(),
+            "total_produced": self._n_assembled,
+            "total_rejected": total_rej,
+            "part_rejects":   self._n_part_rej,
+            "board_rejects":  self._n_board_rej,
+            "qc_passed":      self._n_passed_qc,
+            "total_qc":       total_qc,
+            "qc_pass_rate":   pass_rate,
+            "orders":         orders,
+            "rejects":        list(self._reject_records),
+            "genealogy":      list(self._shipped_records),
+        }
+        return generate_hmi_report_pdf(output_path, summary)
+
+    def _download_pdf_report(self) -> None:
+        default_name = f"skateboard_production_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Save Overall Production Report PDF",
+            initialfile=default_name,
+            defaultextension=".pdf",
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            self.export_report_pdf(path)
+        except Exception as exc:
+            messagebox.showerror(
+                "PDF Export Failed", f"Could not generate PDF report:\n{exc}", parent=self
+            )
+            return
+        messagebox.showinfo(
+            "Report Saved", f"Overall production report saved to:\n{path}", parent=self
         )
 
     # ------------------------------------------------------------------
@@ -937,6 +1205,34 @@ class HMI(tk.Tk):
                     self._n_assembled += 1
                     self._n_passed_qc += 1  # final QC passed for shipped board
                     self._assembled_var.set(str(self._n_assembled))
+                    ord_num = evt.get("order_number", 0)
+                    if ord_num and ord_num in self._order_progress:
+                        d = self._order_progress[ord_num]
+                        d.produced += 1
+                        if d.target_met():
+                            d.status = LineStatus.DONE
+                        self._refresh_wo_bar()
+                    board: Skateboard | None = evt.get("board")
+                    if board is not None:
+                        order_label = (
+                            f"#{board.order_number} {board.order_name}".strip()
+                            if board.order_number
+                            else "Standard Run"
+                        )
+                        rec: dict = {
+                            "serial":    board.serial,
+                            "order":     order_label,
+                            "timestamp": board.timestamp,
+                        }
+                        for cname in ProductionLine.COMPONENT_NAMES:
+                            comp = board.components.get(cname)
+                            if comp is None:
+                                rec[cname] = "—"
+                            elif comp.variant:
+                                rec[cname] = f"{comp.variant} (#{comp.serial})"
+                            else:
+                                rec[cname] = f"{cname.capitalize()} #{comp.serial}"
+                        self._shipped_records.append(rec)
                     unit = "board" if self._n_assembled == 1 else "boards"
                     self._pipe_canvas.itemconfig(
                         self._ship_text_id,
@@ -956,15 +1252,31 @@ class HMI(tk.Tk):
                         self._n_board_rej += 1
                     else:
                         self._n_part_rej += 1
+                    ord_num = evt.get("order_number", 0)
+                    if ord_num and ord_num in self._order_progress:
+                        self._order_progress[ord_num].rejected += 1
                     total_rej = self._n_part_rej + self._n_board_rej
                     self._update_yield_metrics()
                     self._empty_log.place_forget()
+                    now_str = datetime.now().strftime("%H:%M:%S")
+                    order_label = (
+                        f"#{ord_num} {evt.get('order_name', '')}".strip()
+                        if ord_num
+                        else evt.get("order_name", "Standard Run")
+                    )
+                    self._reject_records.append({
+                        "timestamp": now_str,
+                        "order":     order_label,
+                        "item":      evt["item"],
+                        "station":   evt["station"],
+                        "reason":    evt["reason"],
+                    })
                     tag = "even" if total_rej % 2 == 0 else "odd"
                     self._tree.insert(
                         "", "end",
                         values=(
                             total_rej,
-                            datetime.now().strftime("%H:%M:%S"),
+                            now_str,
                             evt["item"],
                             evt["station"],
                             evt["reason"],
@@ -988,9 +1300,21 @@ class HMI(tk.Tk):
                         fg=GREEN if evt.get("state") == "running" else AMBER
                     )
                 elif t == EVT_STOPPED:
+                    if self._current_wo is not None:
+                        ord_num = evt.get("order_number", 0)
+                        if evt.get("completed"):
+                            if ord_num in self._order_progress:
+                                self._order_progress[ord_num].status = LineStatus.DONE
+                            self._launch_next_order()
+                            continue
+                        if ord_num in self._order_progress:
+                            self._order_progress[ord_num].status = LineStatus.STOPPED
+                        self._current_wo = None
+                        self._refresh_wo_bar()
                     self._reset_pipeline()
                     self._btn_start.config(state="normal")
                     self._btn_reset.config(state="normal")
+                    self._btn_clear_wo.config(state="normal" if self._orders else "disabled")
                     self._btn_stop.config(state="disabled")
                     self._banner_stripe.config(bg=AMBER)
                     self._step_label.config(fg=FG)
@@ -1004,7 +1328,7 @@ class HMI(tk.Tk):
                     )
         except queue.Empty:
             pass
-        self.after(40, self._poll)
+        self._poll_id = self.after(40, self._poll)
 
 
 # ---------------------------------------------------------------------------
