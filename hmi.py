@@ -1,7 +1,7 @@
 """
 hmi.py
 ======
-Tkinter HMI for the ball-pen production line.
+Tkinter HMI for the skateboard production line.
 
 Features:
   - Clear step-by-step live pipeline diagram (Make -> Part QC -> Ready Bin
@@ -9,9 +9,9 @@ Features:
     live bin/shipped counts
   - Live plain-English activity banner explaining each manufacturing,
     inspection, rejection, and assembly step as it happens
-  - KPI cards for Shipped Pens, Rejected Items (parts vs. pens), and QC Pass Rate
+  - KPI cards for Shipped Boards, Rejected Items (parts vs. boards), and QC Pass Rate
   - Start / Stop / Reset controls and adjustable speed selector (0.5x to 4x)
-  - Filterable/scrollable Rejection Log with item, station, and clear reason
+  - Scrollable Rejection Log with item, station, and specific defect reason
 
 Run:
     python hmi.py
@@ -55,20 +55,20 @@ RED_HOVER      = "#dc2626"
 AMBER          = "#f59e0b"
 
 COMP_COLORS = {
-    "barrel":    "#38bdf8",
-    "tip":       "#a855f7",
-    "cartridge": "#22c55e",
-    "cap":       "#fb7185",
-    "pen":       "#f59e0b",
+    "deck":       "#38bdf8",
+    "trucks":     "#a855f7",
+    "wheels":     "#22c55e",
+    "bearings":   "#fb7185",
+    "skateboard": "#f59e0b",
 }
 
 COMP_CONTRAST = {
-    "barrel":    "#0f172a",
-    "tip":       "#ffffff",
-    "cartridge": "#0f172a",
-    "cap":       "#0f172a",
-    "pen":       "#0f172a",
-    "reject":    "#ffffff",
+    "deck":       "#0f172a",
+    "trucks":     "#ffffff",
+    "wheels":     "#0f172a",
+    "bearings":   "#0f172a",
+    "skateboard": "#0f172a",
+    "reject":     "#ffffff",
 }
 
 FONT_UI   = "Segoe UI"
@@ -80,10 +80,10 @@ FONT_MONO = "Consolas"
 _CW, _CH = 980, 248
 
 _LANE_Y = {
-    "barrel":    66,
-    "tip":       114,
-    "cartridge": 162,
-    "cap":       210,
+    "deck":     66,
+    "trucks":   114,
+    "wheels":   162,
+    "bearings": 210,
 }
 _CTR_Y = 138
 
@@ -97,10 +97,10 @@ _X_PACK  = 818
 _X_SHIP  = 924
 
 _ASSM_IN_Y = {
-    "barrel":    _CTR_Y - 51,
-    "tip":       _CTR_Y - 17,
-    "cartridge": _CTR_Y + 17,
-    "cap":       _CTR_Y + 51,
+    "deck":     _CTR_Y - 51,
+    "trucks":   _CTR_Y - 17,
+    "wheels":   _CTR_Y + 17,
+    "bearings": _CTR_Y + 51,
 }
 
 # ---------------------------------------------------------------------------
@@ -217,17 +217,18 @@ class InstrumentedLine(ProductionLine):
 
                 inspected = self.qcs[name].process(raw)
                 if inspected is None:
+                    reason = raw.defect_reason or f"Defective {name} failed part inspection"
                     self._q.put({
                         "type":    EVT_REJECTED,
                         "kind":    "part",
                         "item":    f"{label} #{raw.serial}",
                         "station": f"Part QC · {label}",
-                        "reason":  f"Defective {name} failed part inspection",
+                        "reason":  reason,
                     })
                     if not self._stage(
                         f"qc_{name}",
                         "reject",
-                        f"REJECTED · {label} #{raw.serial} failed Part QC — discarded; making a replacement.",
+                        f"REJECTED · {label} #{raw.serial} failed Part QC ({reason}) — making replacement.",
                         outcome="reject",
                         factor=1.15,
                     ):
@@ -249,39 +250,40 @@ class InstrumentedLine(ProductionLine):
 
         parts = {n: self.bins[n].popleft() for n in self.COMPONENT_NAMES}
         self._emit_bins()
-        pen = self.assembly.process(parts)
+        board = self.assembly.process(parts)
 
         if not self._stage(
             "assembly",
-            "pen",
+            "skateboard",
             (
-                f"Step 4 · Assembly — Combining Barrel #{parts['barrel'].serial}, "
-                f"Tip #{parts['tip'].serial}, Cartridge #{parts['cartridge'].serial}, "
-                f"Cap #{parts['cap'].serial} into Pen #{pen.serial}..."
+                f"Step 4 · Assembly — Combining Deck #{parts['deck'].serial}, "
+                f"Trucks #{parts['trucks'].serial}, Wheels #{parts['wheels'].serial}, "
+                f"Bearings #{parts['bearings'].serial} into Skateboard #{board.serial}..."
             ),
         ):
             return None
 
         if not self._stage(
             "final_qc",
-            "pen",
-            f"Step 5 · Final QC — Inspecting assembled Pen #{pen.serial}...",
+            "skateboard",
+            f"Step 5 · Final QC — Inspecting assembled Skateboard #{board.serial}...",
         ):
             return None
 
-        pen_ok = self.final_qc.process(pen)
-        if pen_ok is None:
+        board_ok = self.final_qc.process(board)
+        if board_ok is None:
+            reason = board.defect_reason or "Assembly defect detected during final inspection"
             self._q.put({
                 "type":    EVT_REJECTED,
-                "kind":    "pen",
-                "item":    f"Pen #{pen.serial}",
+                "kind":    "board",
+                "item":    f"Skateboard #{board.serial}",
                 "station": "Final QC",
-                "reason":  "Assembly defect detected during final inspection",
+                "reason":  reason,
             })
             self._stage(
                 "final_qc",
                 "reject",
-                f"REJECTED · Pen #{pen.serial} failed Final QC (assembly defect) — discarded.",
+                f"REJECTED · Skateboard #{board.serial} failed Final QC ({reason}) — discarded.",
                 outcome="reject",
                 factor=1.15,
             )
@@ -289,18 +291,18 @@ class InstrumentedLine(ProductionLine):
 
         if not self._stage(
             "packaging",
-            "pen",
-            f"Step 6 · Package — Wrapping Pen #{pen.serial} for shipment...",
+            "skateboard",
+            f"Step 6 · Package — Wrapping Skateboard #{board.serial} for shipment...",
         ):
             return None
 
-        result = self.packaging.process(pen_ok)
+        result = self.packaging.process(board_ok)
         self._q.put({"type": EVT_ASSEMBLED, "serial": result.serial})
 
         self._stage(
             "shipped",
-            "pen",
-            f"Step 7 · Shipped — Pen #{result.serial} completed and shipped!",
+            "skateboard",
+            f"Step 7 · Shipped — Skateboard #{result.serial} completed and shipped!",
         )
         return result
 
@@ -310,9 +312,9 @@ class InstrumentedLine(ProductionLine):
             self._refill_bins()
             if self._stop.is_set():
                 break
-            pen = self._assemble_one()
-            if pen is not None:
-                self.shipped.append(pen)
+            board = self._assemble_one()
+            if board is not None:
+                self.shipped.append(board)
         self._q.put({
             "type":  EVT_STATUS,
             "state": "stopped",
@@ -326,11 +328,11 @@ class InstrumentedLine(ProductionLine):
 # ---------------------------------------------------------------------------
 
 class HMI(tk.Tk):
-    """Interactive operator dashboard for the ball-pen production line."""
+    """Interactive operator dashboard for the skateboard production line."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.title("Ball Pen Production Line — Operator HMI")
+        self.title("Skateboard Production Line — Operator HMI")
         self.configure(bg=BG)
         self.geometry("1060x800")
         self.minsize(980, 680)
@@ -342,7 +344,7 @@ class HMI(tk.Tk):
 
         self._n_assembled  = 0
         self._n_part_rej   = 0
-        self._n_pen_rej    = 0
+        self._n_board_rej  = 0
         self._n_passed_qc  = 0
         self._bin_counts   = {n: 0 for n in ProductionLine.COMPONENT_NAMES}
 
@@ -382,13 +384,13 @@ class HMI(tk.Tk):
         ).pack(anchor="w")
         tk.Label(
             left,
-            text="Ball Pen Production Line",
+            text="Skateboard Production Line",
             bg=BG, fg=FG,
             font=(FONT_UI, 19, "bold"),
         ).pack(anchor="w")
         tk.Label(
             left,
-            text="Makes 4 parts (barrel, tip, cartridge, cap) → checks quality → assembles & packages finished pens",
+            text="Makes 4 parts (deck, trucks, wheels, bearings) → checks quality → assembles & packages finished skateboards",
             bg=BG, fg=FG_DIM,
             font=(FONT_UI, 9),
         ).pack(anchor="w", pady=(1, 0))
@@ -416,13 +418,13 @@ class HMI(tk.Tk):
 
         self._assembled_var    = tk.StringVar(value="0")
         self._rejected_var     = tk.StringVar(value="0")
-        self._reject_sub_var   = tk.StringVar(value="0 parts · 0 pens")
+        self._reject_sub_var   = tk.StringVar(value="0 parts · 0 boards")
         self._yield_var        = tk.StringVar(value="—")
         self._yield_sub_var    = tk.StringVar(value="0 / 0 QC checks passed")
 
         self._kpi_card(
             row,
-            title="SHIPPED PENS",
+            title="SHIPPED BOARDS",
             value_var=self._assembled_var,
             sub_var=tk.StringVar(value="Passed final QC & packaged"),
             color=GREEN,
@@ -557,12 +559,12 @@ class HMI(tk.Tk):
         legend = tk.Frame(top, bg=SURFACE)
         legend.pack(side="right")
         legend_items = (
-            ("Barrel",    COMP_COLORS["barrel"]),
-            ("Tip",       COMP_COLORS["tip"]),
-            ("Cartridge", COMP_COLORS["cartridge"]),
-            ("Cap",       COMP_COLORS["cap"]),
-            ("Pen",       COMP_COLORS["pen"]),
-            ("Rejected",  RED),
+            ("Deck",       COMP_COLORS["deck"]),
+            ("Trucks",     COMP_COLORS["trucks"]),
+            ("Wheels",     COMP_COLORS["wheels"]),
+            ("Bearings",   COMP_COLORS["bearings"]),
+            ("Skateboard", COMP_COLORS["skateboard"]),
+            ("Rejected",   RED),
         )
         for name, col in legend_items:
             tk.Label(
@@ -609,14 +611,14 @@ class HMI(tk.Tk):
 
         # Column headers explaining each step in plain words
         headers = (
-            (_X_LABEL, "COMPONENT",  "4 part types"),
-            (_X_MAKE,  "1. MAKE",    "5% defect rate"),
-            (_X_QC,    "2. PART QC", "reject bad parts"),
+            (_X_LABEL, "COMPONENT",    "4 part types"),
+            (_X_MAKE,  "1. MAKE",      "5% defect rate"),
+            (_X_QC,    "2. PART QC",   "reject bad parts"),
             (_X_BIN,   "3. READY BIN", "wait for full set"),
-            (_X_ASSM,  "4. ASSEMBLY", "4 parts -> 1 pen"),
-            (_X_FQC,   "5. FINAL QC", "2% defect rate"),
-            (_X_PACK,  "6. PACKAGE", "wrap pen"),
-            (_X_SHIP,  "7. SHIPPED", "done"),
+            (_X_ASSM,  "4. ASSEMBLY",  "4 parts -> 1 board"),
+            (_X_FQC,   "5. FINAL QC",  "2% defect rate"),
+            (_X_PACK,  "6. PACKAGE",   "wrap board"),
+            (_X_SHIP,  "7. SHIPPED",   "done"),
         )
         for hx, title, sub in headers:
             c.create_text(
@@ -676,12 +678,12 @@ class HMI(tk.Tk):
 
         # Downstream shared stations
         stage_box(
-            _X_ASSM, _CTR_Y, 104, 180, "Assembly\n\n4 Parts\n→ 1 Pen", "assembly"
+            _X_ASSM, _CTR_Y, 104, 180, "Assembly\n\n4 Parts\n→ 1 Board", "assembly"
         )
-        stage_box(_X_FQC,  _CTR_Y, 96, 54, "Final QC\nInspect Pen", "final_qc")
-        stage_box(_X_PACK, _CTR_Y, 88, 54, "Package\nWrap Pen",     "packaging")
+        stage_box(_X_FQC,  _CTR_Y, 96, 54, "Final QC\nInspect Board", "final_qc")
+        stage_box(_X_PACK, _CTR_Y, 88, 54, "Package\nWrap Board",     "packaging")
         self._ship_text_id = stage_box(
-            _X_SHIP, _CTR_Y, 80, 54, "Shipped\n0 pens", "shipped"
+            _X_SHIP, _CTR_Y, 80, 54, "Shipped\n0 boards", "shipped"
         )
 
         arrow(_X_ASSM + 52, _CTR_Y, _X_FQC  - 48, _CTR_Y)
@@ -766,7 +768,7 @@ class HMI(tk.Tk):
 
         self._empty_log = tk.Label(
             wrap,
-            text="No rejections recorded yet — all inspected parts and pens passed.",
+            text="No rejections recorded yet — all inspected parts and boards passed.",
             bg=SURFACE_HEADER, fg=FG_MUTED,
             font=(FONT_UI, 9, "italic"),
         )
@@ -836,10 +838,10 @@ class HMI(tk.Tk):
             self._restore_stage(key)
 
     def _update_yield_metrics(self) -> None:
-        total_rej = self._n_part_rej + self._n_pen_rej
+        total_rej = self._n_part_rej + self._n_board_rej
         total_qc  = self._n_passed_qc + total_rej
         self._rejected_var.set(str(total_rej))
-        self._reject_sub_var.set(f"{self._n_part_rej} parts · {self._n_pen_rej} pens")
+        self._reject_sub_var.set(f"{self._n_part_rej} parts · {self._n_board_rej} boards")
         if total_qc == 0:
             self._yield_var.set("—")
             self._yield_sub_var.set("0 / 0 QC checks passed")
@@ -866,13 +868,13 @@ class HMI(tk.Tk):
     def _clear_run_state(self) -> None:
         self._n_assembled = 0
         self._n_part_rej  = 0
-        self._n_pen_rej   = 0
+        self._n_board_rej = 0
         self._n_passed_qc = 0
         self._bin_counts  = {n: 0 for n in ProductionLine.COMPONENT_NAMES}
 
         self._assembled_var.set("0")
         self._update_yield_metrics()
-        self._pipe_canvas.itemconfig(self._ship_text_id, text="Shipped\n0 pens")
+        self._pipe_canvas.itemconfig(self._ship_text_id, text="Shipped\n0 boards")
         self._update_bins(self._bin_counts)
         self._reset_pipeline()
 
@@ -888,7 +890,7 @@ class HMI(tk.Tk):
         self._status_dot.config(fg=GREEN)
         self._banner_stripe.config(bg=ACCENT)
         self._step_label.config(fg=FG)
-        self._step_var.set("Starting production line...")
+        self._step_var.set("Starting skateboard production line...")
 
         self._stop_event.clear()
         random.seed(42)
@@ -933,9 +935,9 @@ class HMI(tk.Tk):
                 t = evt["type"]
                 if t == EVT_ASSEMBLED:
                     self._n_assembled += 1
-                    self._n_passed_qc += 1  # final QC passed for shipped pen
+                    self._n_passed_qc += 1  # final QC passed for shipped board
                     self._assembled_var.set(str(self._n_assembled))
-                    unit = "pen" if self._n_assembled == 1 else "pens"
+                    unit = "board" if self._n_assembled == 1 else "boards"
                     self._pipe_canvas.itemconfig(
                         self._ship_text_id,
                         text=f"Shipped\n{self._n_assembled} {unit}",
@@ -950,11 +952,11 @@ class HMI(tk.Tk):
                         self._update_yield_metrics()
                     self._update_bins(evt["bins"])
                 elif t == EVT_REJECTED:
-                    if evt.get("kind") == "pen":
-                        self._n_pen_rej += 1
+                    if evt.get("kind") == "board":
+                        self._n_board_rej += 1
                     else:
                         self._n_part_rej += 1
-                    total_rej = self._n_part_rej + self._n_pen_rej
+                    total_rej = self._n_part_rej + self._n_board_rej
                     self._update_yield_metrics()
                     self._empty_log.place_forget()
                     tag = "even" if total_rej % 2 == 0 else "odd"
@@ -992,9 +994,12 @@ class HMI(tk.Tk):
                     self._btn_stop.config(state="disabled")
                     self._banner_stripe.config(bg=AMBER)
                     self._step_label.config(fg=FG)
+                    unit = "board" if self._n_assembled == 1 else "boards"
+                    rej_total = self._n_part_rej + self._n_board_rej
+                    rej_unit = "item" if rej_total == 1 else "items"
                     self._step_var.set(
-                        f"Production stopped — {self._n_assembled} pens shipped, "
-                        f"{self._n_part_rej + self._n_pen_rej} items rejected. "
+                        f"Production stopped — {self._n_assembled} {unit} shipped, "
+                        f"{rej_total} {rej_unit} rejected. "
                         "Press Start to run again or Reset to clear."
                     )
         except queue.Empty:
