@@ -1,63 +1,74 @@
-"""Backend logic for the skateboard manufacturing production line."""
+"""
+ballpen_production_line.py
+==========================
+A teaching example: simulate a ball-pen production line in Python.
+
+Concepts demonstrated:
+- Dataclasses for plain data (components, pens)
+- Enums for fixed sets of states
+- Abstract base classes (ABCs) for a common station interface
+- Composition: a ProductionLine is built from Stations
+- Queues to pass work between stations
+- Simple statistics / quality control with randomness
+"""
 
 from __future__ import annotations
 
 import random
-import threading
-import time
-import urllib.error
-import urllib.request
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Callable, Deque, Dict, Iterable, Optional
+from typing import Deque, List, Optional
 
+
+# ---------------------------------------------------------------------------
+# 1. Domain model: what *is* a ball pen?
+# ---------------------------------------------------------------------------
 
 class Quality(Enum):
+    """Quality grade assigned by inspection stations."""
     OK = auto()
     DEFECTIVE = auto()
 
 
-class MachineState(Enum):
-    IDLE = auto()
-    RUNNING = auto()
-    STOPPED = auto()
-    FAULTED = auto()
-
-
 @dataclass
 class Component:
+    """A generic part that goes into a pen (barrel, tip, cartridge, cap)."""
     name: str
     serial: int
     quality: Quality = Quality.OK
-    defect_reason: str = ""
 
 
 @dataclass
-class Skateboard:
+class BallPen:
+    """Finished or in-progress pen: a composition of components."""
     serial: int
-    deck: Optional[Component] = None
-    trucks: Optional[Component] = None
-    wheels: Optional[Component] = None
-    bearings: Optional[Component] = None
+    barrel: Optional[Component] = None
+    tip: Optional[Component] = None
+    cartridge: Optional[Component] = None
+    cap: Optional[Component] = None
     quality: Quality = Quality.OK
-    defect_reason: str = ""
     packaged: bool = False
 
     def is_complete(self) -> bool:
-        return all((self.deck, self.trucks, self.wheels, self.bearings))
+        """Has every component been installed?"""
+        return all([self.barrel, self.tip, self.cartridge, self.cap])
 
 
-@dataclass
-class RejectRecord:
-    item: str
-    station: str
-    reason: str
-
+# ---------------------------------------------------------------------------
+# 2. Stations: each step on the line is its own class
+# ---------------------------------------------------------------------------
 
 class Station(ABC):
-    def __init__(self, name: str, defect_rate: float = 0.0) -> None:
+    """Abstract base for any station on the line.
+
+    Every concrete station must implement `process`, which takes one item
+    from its input and returns the (possibly transformed) item, or None
+    if the item should be discarded (e.g., failed QC).
+    """
+
+    def __init__(self, name: str, defect_rate: float = 0.0):
         self.name = name
         self.defect_rate = defect_rate
         self.processed = 0
@@ -65,309 +76,174 @@ class Station(ABC):
 
     @abstractmethod
     def process(self, item):
-        raise NotImplementedError
+        ...
 
-    def maybe_defect(self, reasons: Iterable[str]) -> tuple[Quality, str]:
-        if random.random() < self.defect_rate:
-            return Quality.DEFECTIVE, random.choice(tuple(reasons))
-        return Quality.OK, ""
+    def _maybe_defect(self) -> Quality:
+        """Helper: simulate manufacturing variance."""
+        return (
+            Quality.DEFECTIVE
+            if random.random() < self.defect_rate
+            else Quality.OK
+        )
 
     def log(self, message: str) -> None:
-        print(f"[{self.name:<20}] {message}")
+        print(f"[{self.name:<18}] {message}")
 
 
 class ComponentMaker(Station):
-    COMPONENT_REASON = {
-        "deck": ("Warped deck", "Cracked deck", "Incorrect deck length"),
-        "trucks": ("Loose truck geometry", "Bent truck hanger", "Damaged mounting hole"),
-        "wheels": ("Out-of-round wheel", "Wheel tread crack", "Incorrect wheel hardness"),
-        "bearings": ("Bearing corrosion", "Excessive bearing clearance", "Bearing seal damage"),
-    }
+    """Manufactures one type of component (barrels, tips, ...)."""
 
-    def __init__(self, component_name: str, defect_rate: float = 0.055) -> None:
-        super().__init__(f"Make {component_name}", defect_rate)
+    def __init__(self, component_name: str, defect_rate: float = 0.05):
+        super().__init__(name=f"Make {component_name}", defect_rate=defect_rate)
         self.component_name = component_name
         self._counter = 0
 
     def process(self, _ignored=None) -> Component:
         self._counter += 1
         self.processed += 1
-        quality, reason = self.maybe_defect(self.COMPONENT_REASON[self.component_name])
-        component = Component(self.component_name, self._counter, quality, reason)
-        self.log(
-            f"produced {component.name}#{component.serial}"
-            f" -> {component.quality.name}"
+        part = Component(
+            name=self.component_name,
+            serial=self._counter,
+            quality=self._maybe_defect(),
         )
-        return component
+        self.log(f"produced {part.name}#{part.serial} -> {part.quality.name}")
+        return part
 
 
-class ComponentQualityControl(Station):
+class QualityControl(Station):
+    """Discards defective components before they reach assembly."""
+
     def process(self, item: Component) -> Optional[Component]:
         self.processed += 1
         if item.quality is Quality.DEFECTIVE:
             self.rejected += 1
-            self.log(f"REJECT {item.name}#{item.serial}: {item.defect_reason}")
+            self.log(f"REJECT {item.name}#{item.serial}")
             return None
-        self.log(f"pass {item.name}#{item.serial}")
+        self.log(f"pass   {item.name}#{item.serial}")
         return item
 
 
 class AssemblyStation(Station):
-    def __init__(self, defect_rate: float = 0.025) -> None:
-        super().__init__("Assembly", defect_rate)
+    """Combines four good components into a single pen."""
+
+    def __init__(self, defect_rate: float = 0.02):
+        super().__init__(name="Assembly", defect_rate=defect_rate)
         self._counter = 0
 
-    def process(self, parts: Dict[str, Component]) -> Skateboard:
+    def process(self, parts: dict) -> BallPen:
         self._counter += 1
         self.processed += 1
-        quality, reason = self.maybe_defect(
-            ("Truck misalignment", "Wheel mounting fault", "Loose bearing fit")
-        )
-        board = Skateboard(
+        pen = BallPen(
             serial=self._counter,
-            deck=parts["deck"],
-            trucks=parts["trucks"],
-            wheels=parts["wheels"],
-            bearings=parts["bearings"],
-            quality=quality,
-            defect_reason=reason,
+            barrel=parts["barrel"],
+            tip=parts["tip"],
+            cartridge=parts["cartridge"],
+            cap=parts["cap"],
+            quality=self._maybe_defect(),  # assembly itself can fail
         )
-        self.log(f"assembled Skateboard#{board.serial} -> {board.quality.name}")
-        return board
+        self.log(f"assembled Pen#{pen.serial} -> {pen.quality.name}")
+        return pen
 
 
 class FinalInspection(Station):
-    def __init__(self, name: str = "Final QC", defect_rate: float = 0.0) -> None:
-        super().__init__(name, defect_rate)
+    """Final QC: a pen must be complete *and* non-defective."""
 
-    def process(self, board: Skateboard) -> Optional[Skateboard]:
+    def process(self, pen: BallPen) -> Optional[BallPen]:
         self.processed += 1
-        if not board.is_complete():
-            board.quality = Quality.DEFECTIVE
-            board.defect_reason = "Incomplete skateboard assembly"
-        if board.quality is Quality.DEFECTIVE:
+        if not pen.is_complete() or pen.quality is Quality.DEFECTIVE:
             self.rejected += 1
-            self.log(f"REJECT Skateboard#{board.serial}: {board.defect_reason}")
+            self.log(f"REJECT Pen#{pen.serial}")
             return None
-        self.log(f"pass Skateboard#{board.serial}")
-        return board
+        self.log(f"pass   Pen#{pen.serial}")
+        return pen
 
 
 class Packaging(Station):
-    def process(self, board: Skateboard) -> Skateboard:
+    """Wraps the pen — the last step before shipping."""
+
+    def __init__(self):
+        super().__init__(name="Packaging")
+
+    def process(self, pen: BallPen) -> BallPen:
         self.processed += 1
-        board.packaged = True
-        self.log(f"packaged Skateboard#{board.serial}")
-        return board
+        pen.packaged = True
+        self.log(f"packaged Pen#{pen.serial}")
+        return pen
 
 
-class InfluxWriter:
-    """Optional InfluxDB v2 line-protocol writer."""
-
-    def __init__(
-        self,
-        url: str = "http://localhost:8086",
-        token: str = "skateboard-super-secret-token",
-        org: str = "skateboard",
-        bucket: str = "production",
-    ) -> None:
-        self.url = url.rstrip("/")
-        self.token = token
-        self.org = org
-        self.bucket = bucket
-
-    def write(self, measurement: str, fields: Dict[str, float], tags: Optional[Dict[str, str]] = None) -> bool:
-        tag_text = ""
-        if tags:
-            tag_text = "," + ",".join(
-                f"{key}={str(value).replace(' ', '\\ ')}"
-                for key, value in tags.items()
-            )
-        field_text = ",".join(
-            f"{key}={value}" if isinstance(value, (int, float))
-            else f"{key}=\"{value}\""
-            for key, value in fields.items()
-        )
-        body = f"{measurement}{tag_text} {field_text}".encode("utf-8")
-        endpoint = (
-            f"{self.url}/api/v2/write?org={self.org}"
-            f"&bucket={self.bucket}&precision=s"
-        )
-        request = urllib.request.Request(
-            endpoint,
-            data=body,
-            headers={
-                "Authorization": f"Token {self.token}",
-                "Content-Type": "text/plain",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=1.0) as response:
-                return 200 <= response.status < 300
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return False
-
+# ---------------------------------------------------------------------------
+# 3. The production line: orchestrates the stations
+# ---------------------------------------------------------------------------
 
 class ProductionLine:
-    COMPONENT_NAMES = ("deck", "trucks", "wheels", "bearings")
+    """Runs the whole line for a target number of pens."""
 
-    def __init__(
-        self,
-        stop_event: Optional[threading.Event] = None,
-        on_event: Optional[Callable[[dict], None]] = None,
-        influx: Optional[InfluxWriter] = None,
-        stage_delay: float = 0.35,
-    ) -> None:
-        self.stop_event = stop_event or threading.Event()
-        self.on_event = on_event or (lambda _event: None)
-        self.influx = influx
-        self.stage_delay = stage_delay
-        self.state = MachineState.IDLE
-        self.temperature = 24.0
-        self.makers = {
-            name: ComponentMaker(name)
-            for name in self.COMPONENT_NAMES
-        }
-        self.qcs = {
-            name: ComponentQualityControl(f"QC {name}")
-            for name in self.COMPONENT_NAMES
-        }
-        self.bins: Dict[str, Deque[Component]] = {
-            name: deque() for name in self.COMPONENT_NAMES
+    COMPONENT_NAMES = ("barrel", "tip", "cartridge", "cap")
+
+    def __init__(self):
+        # One maker + one QC per component
+        self.makers = {n: ComponentMaker(n) for n in self.COMPONENT_NAMES}
+        self.qcs = {n: QualityControl(name=f"QC {n}") for n in self.COMPONENT_NAMES}
+        # Queues hold *good* components waiting for assembly
+        self.bins: dict[str, Deque[Component]] = {
+            n: deque() for n in self.COMPONENT_NAMES
         }
         self.assembly = AssemblyStation()
-        self.final_qc = FinalInspection("Final QC")
-        self.packaging = Packaging("Packaging")
-        self.shipped: list[Skateboard] = []
-        self.rejects: list[RejectRecord] = []
+        self.final_qc = FinalInspection(name="Final QC")
+        self.packaging = Packaging()
+        self.shipped: List[BallPen] = []
 
-    def emit(self, event_type: str, **values) -> None:
-        event = {"type": event_type, **values}
-        self.on_event(event)
+    # -- internal helpers ----------------------------------------------------
 
-    def stage(self, key: str, component: str) -> bool:
-        if self.stop_event.is_set():
-            return False
-        self.emit("stage", stage=key, component=component)
-        time.sleep(self.stage_delay)
-        return not self.stop_event.is_set()
-
-    def refill_bins(self) -> bool:
+    def _refill_bins(self) -> None:
+        """Make + inspect components until each bin has at least one."""
         for name in self.COMPONENT_NAMES:
             while not self.bins[name]:
-                if not self.stage(f"make_{name}", name):
-                    return False
                 raw = self.makers[name].process()
-
-                if not self.stage(f"qc_{name}", name):
-                    return False
                 inspected = self.qcs[name].process(raw)
-
-                if inspected is None:
-                    record = RejectRecord(
-                        item=f"{name.capitalize()} #{raw.serial}",
-                        station=f"QC - {name}",
-                        reason=raw.defect_reason,
-                    )
-                    self.rejects.append(record)
-                    self.emit("rejected", item=record.item, station=record.station, reason=record.reason)
-                    self.write_metrics()
-                else:
-                    if not self.stage(f"bin_{name}", name):
-                        return False
+                if inspected is not None:
                     self.bins[name].append(inspected)
-        return True
 
-    def assemble_one(self) -> Optional[Skateboard]:
-        if not self.stage("assembly", "skateboard"):
+    def _assemble_one(self) -> Optional[BallPen]:
+        parts = {n: self.bins[n].popleft() for n in self.COMPONENT_NAMES}
+        pen = self.assembly.process(parts)
+        pen = self.final_qc.process(pen)
+        if pen is None:
             return None
-        parts = {name: self.bins[name].popleft() for name in self.COMPONENT_NAMES}
-        board = self.assembly.process(parts)
+        return self.packaging.process(pen)
 
-        if not self.stage("final_qc", "skateboard"):
-            return None
-        inspected = self.final_qc.process(board)
-        if inspected is None:
-            record = RejectRecord(
-                item=f"Skateboard #{board.serial}",
-                station="Final QC",
-                reason=board.defect_reason,
-            )
-            self.rejects.append(record)
-            self.emit("rejected", item=record.item, station=record.station, reason=record.reason)
-            self.write_metrics()
-            return None
+    # -- public API ----------------------------------------------------------
 
-        if not self.stage("packaging", "skateboard"):
-            return None
-        board = self.packaging.process(inspected)
+    def run(self, target: int) -> None:
+        """Produce `target` shippable pens."""
+        print(f"\n=== Starting production: target = {target} pens ===\n")
+        while len(self.shipped) < target:
+            self._refill_bins()
+            pen = self._assemble_one()
+            if pen is not None:
+                self.shipped.append(pen)
+        self._report()
 
-        if not self.stage("shipped", "skateboard"):
-            return board
-        self.shipped.append(board)
-        self.emit("assembled", serial=board.serial)
-        self.write_metrics()
-        return board
-
-    def write_metrics(self) -> None:
-        if self.influx is None:
-            return
-        self.temperature = max(20.0, min(42.0, self.temperature + random.uniform(-0.35, 0.35)))
-        state_value = {
-            MachineState.IDLE: 0.0,
-            MachineState.RUNNING: 1.0,
-            MachineState.STOPPED: 2.0,
-            MachineState.FAULTED: 3.0,
-        }[self.state]
-        self.influx.write(
-            "machine",
-            {
-                "state": state_value,
-                "parts_produced": float(len(self.shipped)),
-                "rejects": float(len(self.rejects)),
-                "temperature": float(self.temperature),
-            },
-        )
-
-    def run_until_stopped(self) -> None:
-        self.state = MachineState.RUNNING
-        self.emit("status", msg="● Running")
-        self.write_metrics()
-        while not self.stop_event.is_set():
-            if not self.refill_bins():
-                break
-            self.assemble_one()
-
-        self.state = MachineState.STOPPED
-        self.emit("status", msg=f"■ Stopped — {len(self.shipped)} skateboards shipped")
-        self.write_metrics()
-        self.emit("stopped")
-
-    def report(self) -> None:
-        print("\n=== Skateboard Production Report ===")
-        stations = [
+    def _report(self) -> None:
+        print("\n=== Production report ===")
+        all_stations: list[Station] = [
             *self.makers.values(),
             *self.qcs.values(),
             self.assembly,
             self.final_qc,
             self.packaging,
         ]
-        for station in stations:
+        for s in all_stations:
             print(
-                f"{station.name:<20} processed={station.processed:<4}"
-                f" rejected={station.rejected}"
+                f"{s.name:<18} processed={s.processed:<4} rejected={s.rejected}"
             )
-        print(f"Shipped skateboards: {len(self.shipped)}")
-        print(f"Reject records: {len(self.rejects)}")
+        print(f"\nShipped pens: {len(self.shipped)}")
 
+
+# ---------------------------------------------------------------------------
+# 4. Entry point
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    random.seed(42)
-    line = ProductionLine(stage_delay=0.05)
-    line.stop_event.clear()
-    timer = threading.Timer(2.0, line.stop_event.set)
-    timer.start()
-    line.run_until_stopped()
-    timer.join()
-    line.report()
+    random.seed(42)  # reproducible classroom output
+    ProductionLine().run(target=5)
