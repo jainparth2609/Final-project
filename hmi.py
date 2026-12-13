@@ -4,12 +4,14 @@ hmi.py
 Tkinter HMI for the ball-pen production line.
 
 Features:
-  - Start / Stop controls
-  - Production speed at 1/10 of original (STEP_DELAY per stage)
-  - Pipeline stage indicator — same workflow as anim.py, station boxes
-    light up in the component's colour as work passes through them
-  - Live counters: assembled pens and total rejects
-  - Rejection log: item, station, and reason for every reject
+  - Clear step-by-step live pipeline diagram (Make -> Part QC -> Ready Bin
+    -> Assembly -> Final QC -> Package -> Shipped) with full labels and
+    live bin/shipped counts
+  - Live plain-English activity banner explaining each manufacturing,
+    inspection, rejection, and assembly step as it happens
+  - KPI cards for Shipped Pens, Rejected Items (parts vs. pens), and QC Pass Rate
+  - Start / Stop / Reset controls and adjustable speed selector (0.5x to 4x)
+  - Filterable/scrollable Rejection Log with item, station, and clear reason
 
 Run:
     python hmi.py
@@ -17,69 +19,129 @@ Run:
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import random
 import sys
 import threading
-import time
 import tkinter as tk
+from datetime import datetime
 from tkinter import ttk
+from typing import Callable
 
 sys.path.insert(0, os.path.dirname(__file__))
 from prod import ProductionLine
 
 # ---------------------------------------------------------------------------
-# Colour palette
+# Theme & colour palette
 # ---------------------------------------------------------------------------
-BG     = "#1a2332"
-PANEL  = "#243044"
-ACCENT = "#00b4d8"
-GREEN  = "#2dc653"
-RED    = "#e63946"
-AMBER  = "#f4a261"
-FG     = "#e0e8f0"
-FG_DIM = "#7a8fa8"
-HEADER = "#0d1b2a"
+BG             = "#0f172a"
+SURFACE        = "#1e293b"
+SURFACE_ALT    = "#263348"
+SURFACE_HEADER = "#131c2e"
+BORDER         = "#334155"
+BORDER_BRIGHT  = "#475569"
 
-COMP_COLORS = {          # same as anim.py
-    "barrel":    "#3498db",
-    "tip":       "#9b59b6",
-    "cartridge": "#2ecc71",
-    "cap":       "#e74c3c",
-    "pen":       "#f39c12",
+FG             = "#f1f5f9"
+FG_DIM         = "#94a3b8"
+FG_MUTED       = "#64748b"
+
+ACCENT         = "#38bdf8"
+GREEN          = "#22c55e"
+GREEN_HOVER    = "#16a34a"
+RED            = "#ef4444"
+RED_HOVER      = "#dc2626"
+AMBER          = "#f59e0b"
+
+COMP_COLORS = {
+    "barrel":    "#38bdf8",
+    "tip":       "#a855f7",
+    "cartridge": "#22c55e",
+    "cap":       "#fb7185",
+    "pen":       "#f59e0b",
+}
+
+COMP_CONTRAST = {
+    "barrel":    "#0f172a",
+    "tip":       "#ffffff",
+    "cartridge": "#0f172a",
+    "cap":       "#0f172a",
+    "pen":       "#0f172a",
+    "reject":    "#ffffff",
+}
+
+FONT_UI   = "Segoe UI"
+FONT_MONO = "Consolas"
+
+# ---------------------------------------------------------------------------
+# Pipeline canvas layout
+# ---------------------------------------------------------------------------
+_CW, _CH = 980, 248
+
+_LANE_Y = {
+    "barrel":    66,
+    "tip":       114,
+    "cartridge": 162,
+    "cap":       210,
+}
+_CTR_Y = 138
+
+_X_LABEL = 58
+_X_MAKE  = 176
+_X_QC    = 304
+_X_BIN   = 432
+_X_ASSM  = 576
+_X_FQC   = 702
+_X_PACK  = 818
+_X_SHIP  = 924
+
+_ASSM_IN_Y = {
+    "barrel":    _CTR_Y - 51,
+    "tip":       _CTR_Y - 17,
+    "cartridge": _CTR_Y + 17,
+    "cap":       _CTR_Y + 51,
 }
 
 # ---------------------------------------------------------------------------
-# Pipeline canvas layout  (mirrors anim.py station positions)
+# Timing
 # ---------------------------------------------------------------------------
-_CW,  _CH    = 650, 168   # canvas width / height in pixels
-_BHW, _BHH   = 30,  13   # box half-width / half-height  → 60 × 26 px per box
-
-_LANE_Y = {"barrel": 26, "tip": 68, "cartridge": 110, "cap": 152}
-_CTR_Y  = 89              # (26 + 152) / 2  — vertical centre for downstream row
-
-_X_MAKE  =  50
-_X_QC    = 145
-_X_BIN   = 240
-_X_ASSM  = 345
-_X_FQC   = 435
-_X_PACK  = 520
-_X_SHIP  = 610
+STEP_DELAY = 0.40  # base seconds per stage at 1x speed (~1/10 original speed)
+SPEED_OPTIONS = (
+    ("0.5x Slow", 0.5),
+    ("1x Normal", 1.0),
+    ("2x Fast",   2.0),
+    ("4x Turbo",  4.0),
+)
 
 # ---------------------------------------------------------------------------
-# Timing  — each stage takes STEP_DELAY seconds, giving ~1/10 original speed
-# ---------------------------------------------------------------------------
-STEP_DELAY = 0.40         # seconds per stage; full happy-path ≈ 17 × 0.40 s
-
-# ---------------------------------------------------------------------------
-# Internal event protocol  (production thread → UI thread via queue)
+# Internal event protocol (production thread -> UI thread via queue)
 # ---------------------------------------------------------------------------
 EVT_ASSEMBLED = "assembled"
 EVT_REJECTED  = "rejected"
 EVT_STAGE     = "stage"
+EVT_BINS      = "bins"
 EVT_STATUS    = "status"
 EVT_STOPPED   = "stopped"
+
+
+def _rounded_rect_points(
+    x0: float, y0: float, x1: float, y1: float, radius: float = 8.0
+) -> list[float]:
+    """Return polygon vertices forming a smooth rounded rectangle."""
+    r = min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0)
+    pts: list[float] = []
+    corners = (
+        (x1 - r, y0 + r, -90,   0),
+        (x1 - r, y1 - r,   0,  90),
+        (x0 + r, y1 - r,  90, 180),
+        (x0 + r, y0 + r, 180, 270),
+    )
+    for cx, cy, start_deg, end_deg in corners:
+        for step in range(6):
+            angle = math.radians(start_deg + (end_deg - start_deg) * step / 5.0)
+            pts.extend((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    return pts
 
 
 # ---------------------------------------------------------------------------
@@ -87,69 +149,163 @@ EVT_STOPPED   = "stopped"
 # ---------------------------------------------------------------------------
 
 class InstrumentedLine(ProductionLine):
-    """ProductionLine that emits stage/counter events and respects a stop flag."""
+    """ProductionLine that emits detailed stage/counter events and respects stop."""
 
-    def __init__(self, event_queue: queue.Queue, stop_event: threading.Event):
+    def __init__(
+        self,
+        event_queue: queue.Queue,
+        stop_event: threading.Event,
+        get_delay: Callable[[], float] | None = None,
+    ) -> None:
         super().__init__()
-        self._q    = event_queue
-        self._stop = stop_event
+        self._q         = event_queue
+        self._stop      = stop_event
+        self._get_delay = get_delay or (lambda: STEP_DELAY)
 
-    def _stage(self, key: str, component: str) -> None:
-        """Post a stage-highlight event then sleep for STEP_DELAY."""
-        if not self._stop.is_set():
-            self._q.put({"type": EVT_STAGE, "stage": key, "component": component})
-            time.sleep(STEP_DELAY)
+    def _wait_step(self, factor: float = 1.0) -> bool:
+        """Sleep for one step while staying immediately interruptible by stop."""
+        delay = max(0.03, self._get_delay() * factor)
+        return not self._stop.wait(timeout=delay)
+
+    def _stage(
+        self,
+        key: str,
+        component: str,
+        detail: str,
+        outcome: str = "active",
+        factor: float = 1.0,
+    ) -> bool:
+        """Emit a stage event and wait; return False if stopped."""
+        if self._stop.is_set():
+            return False
+        self._q.put({
+            "type":      EVT_STAGE,
+            "stage":     key,
+            "component": component,
+            "detail":    detail,
+            "outcome":   outcome,
+        })
+        return self._wait_step(factor)
+
+    def _emit_bins(self) -> None:
+        self._q.put({
+            "type": EVT_BINS,
+            "bins": {n: len(self.bins[n]) for n in self.COMPONENT_NAMES},
+        })
 
     def _refill_bins(self) -> None:
         for name in self.COMPONENT_NAMES:
+            label = name.capitalize()
             while not self.bins[name]:
                 if self._stop.is_set():
                     return
-                self._stage(f"make_{name}", name)
+
                 raw = self.makers[name].process()
+                if not self._stage(
+                    f"make_{name}",
+                    name,
+                    f"Step 1 · Make {label} — Creating {label} #{raw.serial}...",
+                ):
+                    return
 
-                self._stage(f"qc_{name}", name)
+                if not self._stage(
+                    f"qc_{name}",
+                    name,
+                    f"Step 2 · Part QC — Inspecting {label} #{raw.serial} for defects...",
+                ):
+                    return
+
                 inspected = self.qcs[name].process(raw)
-
                 if inspected is None:
                     self._q.put({
                         "type":    EVT_REJECTED,
-                        "item":    f"{name.capitalize()} #{raw.serial}",
-                        "station": f"QC – {name}",
-                        "reason":  "Defective component",
+                        "kind":    "part",
+                        "item":    f"{label} #{raw.serial}",
+                        "station": f"Part QC · {label}",
+                        "reason":  f"Defective {name} failed part inspection",
                     })
+                    if not self._stage(
+                        f"qc_{name}",
+                        "reject",
+                        f"REJECTED · {label} #{raw.serial} failed Part QC — discarded; making a replacement.",
+                        outcome="reject",
+                        factor=1.15,
+                    ):
+                        return
                 else:
-                    self._stage(f"bin_{name}", name)
                     self.bins[name].append(inspected)
+                    self._emit_bins()
+                    count = len(self.bins[name])
+                    if not self._stage(
+                        f"bin_{name}",
+                        name,
+                        f"Step 3 · Ready Bin — {label} #{raw.serial} passed QC ({count} waiting for assembly).",
+                    ):
+                        return
 
     def _assemble_one(self):
         if self._stop.is_set():
             return None
 
-        self._stage("assembly", "pen")
-        parts  = {n: self.bins[n].popleft() for n in self.COMPONENT_NAMES}
-        pen    = self.assembly.process(parts)
+        parts = {n: self.bins[n].popleft() for n in self.COMPONENT_NAMES}
+        self._emit_bins()
+        pen = self.assembly.process(parts)
 
-        self._stage("final_qc", "pen")
+        if not self._stage(
+            "assembly",
+            "pen",
+            (
+                f"Step 4 · Assembly — Combining Barrel #{parts['barrel'].serial}, "
+                f"Tip #{parts['tip'].serial}, Cartridge #{parts['cartridge'].serial}, "
+                f"Cap #{parts['cap'].serial} into Pen #{pen.serial}..."
+            ),
+        ):
+            return None
+
+        if not self._stage(
+            "final_qc",
+            "pen",
+            f"Step 5 · Final QC — Inspecting assembled Pen #{pen.serial}...",
+        ):
+            return None
+
         pen_ok = self.final_qc.process(pen)
         if pen_ok is None:
             self._q.put({
                 "type":    EVT_REJECTED,
+                "kind":    "pen",
                 "item":    f"Pen #{pen.serial}",
                 "station": "Final QC",
-                "reason":  "Assembly defect",
+                "reason":  "Assembly defect detected during final inspection",
             })
+            self._stage(
+                "final_qc",
+                "reject",
+                f"REJECTED · Pen #{pen.serial} failed Final QC (assembly defect) — discarded.",
+                outcome="reject",
+                factor=1.15,
+            )
             return None
 
-        self._stage("packaging", "pen")
+        if not self._stage(
+            "packaging",
+            "pen",
+            f"Step 6 · Package — Wrapping Pen #{pen.serial} for shipment...",
+        ):
+            return None
+
         result = self.packaging.process(pen_ok)
         self._q.put({"type": EVT_ASSEMBLED, "serial": result.serial})
 
-        self._stage("shipped", "pen")
+        self._stage(
+            "shipped",
+            "pen",
+            f"Step 7 · Shipped — Pen #{result.serial} completed and shipped!",
+        )
         return result
 
     def run_until_stopped(self) -> None:
-        self._q.put({"type": EVT_STATUS, "msg": "● Running"})
+        self._q.put({"type": EVT_STATUS, "state": "running", "msg": "RUNNING"})
         while not self._stop.is_set():
             self._refill_bins()
             if self._stop.is_set():
@@ -158,8 +314,9 @@ class InstrumentedLine(ProductionLine):
             if pen is not None:
                 self.shipped.append(pen)
         self._q.put({
-            "type": EVT_STATUS,
-            "msg":  f"■ Stopped  —  {len(self.shipped)} pens shipped",
+            "type":  EVT_STATUS,
+            "state": "stopped",
+            "msg":   f"STOPPED · {len(self.shipped)} shipped",
         })
         self._q.put({"type": EVT_STOPPED})
 
@@ -169,20 +326,31 @@ class InstrumentedLine(ProductionLine):
 # ---------------------------------------------------------------------------
 
 class HMI(tk.Tk):
+    """Interactive operator dashboard for the ball-pen production line."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.title("Ball Pen Production Line — HMI")
+        self.title("Ball Pen Production Line — Operator HMI")
         self.configure(bg=BG)
-        self.resizable(False, False)
+        self.geometry("1060x800")
+        self.minsize(980, 680)
 
-        self._q              : queue.Queue             = queue.Queue()
-        self._stop_event                               = threading.Event()
-        self._thread         : threading.Thread | None = None
-        self._n_assembled    = 0
-        self._n_rejected     = 0
-        self._active_stage   : str | None              = None
-        self._stage_items    : dict[str, tuple]        = {}  # key → (rect_id, text_id)
+        self._q            : queue.Queue             = queue.Queue()
+        self._stop_event   : threading.Event         = threading.Event()
+        self._thread       : threading.Thread | None = None
+        self._speed_mult   : float                   = 1.0
+
+        self._n_assembled  = 0
+        self._n_part_rej   = 0
+        self._n_pen_rej    = 0
+        self._n_passed_qc  = 0
+        self._bin_counts   = {n: 0 for n in ProductionLine.COMPONENT_NAMES}
+
+        self._active_stage : str | None              = None
+        self._stage_items  : dict[str, tuple]        = {}
+        self._bin_texts    : dict[str, int]          = {}
+        self._ship_text_id : int                     = 0
+        self._speed_btns   : dict[float, tk.Button]  = {}
 
         self._build_ui()
         self._poll()
@@ -192,229 +360,570 @@ class HMI(tk.Tk):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        # ── Title bar ──────────────────────────────────────────────────
-        hdr = tk.Frame(self, bg=HEADER, pady=10)
-        hdr.pack(fill="x")
+        shell = tk.Frame(self, bg=BG, padx=20, pady=12)
+        shell.pack(fill="both", expand=True)
+
+        self._build_header(shell)
+        self._build_metrics_and_controls(shell)
+        self._build_pipeline_section(shell)
+        self._build_rejection_log(shell)
+
+    def _build_header(self, parent: tk.Frame) -> None:
+        hdr = tk.Frame(parent, bg=BG)
+        hdr.pack(fill="x", pady=(0, 8))
+
+        left = tk.Frame(hdr, bg=BG)
+        left.pack(side="left", anchor="w")
         tk.Label(
-            hdr, text="BALL PEN PRODUCTION LINE — HMI",
-            bg=HEADER, fg=ACCENT,
-            font=("Courier New", 15, "bold"),
-        ).pack()
+            left,
+            text="MANUFACTURING CONTROL DASHBOARD",
+            bg=BG, fg=ACCENT,
+            font=(FONT_UI, 8, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            left,
+            text="Ball Pen Production Line",
+            bg=BG, fg=FG,
+            font=(FONT_UI, 19, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            left,
+            text="Makes 4 parts (barrel, tip, cartridge, cap) → checks quality → assembles & packages finished pens",
+            bg=BG, fg=FG_DIM,
+            font=(FONT_UI, 9),
+        ).pack(anchor="w", pady=(1, 0))
 
-        # ── Counters + controls ────────────────────────────────────────
-        mid = tk.Frame(self, bg=BG, padx=20, pady=14)
-        mid.pack(fill="x")
+        badge = tk.Frame(
+            hdr, bg=SURFACE, padx=14, pady=8,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        badge.pack(side="right", anchor="ne", pady=4)
+        self._status_dot = tk.Label(
+            badge, text="●", bg=SURFACE, fg=AMBER,
+            font=(FONT_UI, 11, "bold"),
+        )
+        self._status_dot.pack(side="left", padx=(0, 7))
+        self._status_var = tk.StringVar(value="IDLE")
+        tk.Label(
+            badge, textvariable=self._status_var,
+            bg=SURFACE, fg=FG,
+            font=(FONT_UI, 10, "bold"),
+        ).pack(side="left")
 
-        self._assembled_var = tk.StringVar(value="0")
-        self._rejected_var  = tk.StringVar(value="0")
+    def _build_metrics_and_controls(self, parent: tk.Frame) -> None:
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x", pady=(0, 10))
 
-        self._counter_tile("Assembled Pens", self._assembled_var, GREEN, mid, col=0)
-        self._counter_tile("Total Rejects",  self._rejected_var,  RED,   mid, col=1)
+        self._assembled_var    = tk.StringVar(value="0")
+        self._rejected_var     = tk.StringVar(value="0")
+        self._reject_sub_var   = tk.StringVar(value="0 parts · 0 pens")
+        self._yield_var        = tk.StringVar(value="—")
+        self._yield_sub_var    = tk.StringVar(value="0 / 0 QC checks passed")
 
-        btn_col = tk.Frame(mid, bg=BG)
-        btn_col.grid(row=0, column=2, padx=30)
+        self._kpi_card(
+            row,
+            title="SHIPPED PENS",
+            value_var=self._assembled_var,
+            sub_var=tk.StringVar(value="Passed final QC & packaged"),
+            color=GREEN,
+        ).pack(side="left", fill="both", expand=True, padx=(0, 10))
+
+        self._kpi_card(
+            row,
+            title="TOTAL REJECTS",
+            value_var=self._rejected_var,
+            sub_var=self._reject_sub_var,
+            color=RED,
+        ).pack(side="left", fill="both", expand=True, padx=(0, 10))
+
+        self._kpi_card(
+            row,
+            title="QC PASS RATE",
+            value_var=self._yield_var,
+            sub_var=self._yield_sub_var,
+            color=ACCENT,
+        ).pack(side="left", fill="both", expand=True, padx=(0, 12))
+
+        ctrl = tk.Frame(
+            row, bg=SURFACE, padx=14, pady=10,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        ctrl.pack(side="right", fill="y")
+
+        btn_row = tk.Frame(ctrl, bg=SURFACE)
+        btn_row.pack(fill="x", pady=(0, 8))
 
         self._btn_start = tk.Button(
-            btn_col, text="▶  START",
-            bg=GREEN, fg="#000", activebackground="#22a844",
-            font=("Courier New", 12, "bold"),
-            width=12, relief="flat", cursor="hand2",
+            btn_row, text="▶  Start",
+            bg=GREEN, fg="#06210f",
+            activebackground=GREEN_HOVER, activeforeground="#ffffff",
+            disabledforeground="#3b5e47",
+            font=(FONT_UI, 10, "bold"),
+            width=9, pady=5, relief="flat", cursor="hand2",
             command=self._start,
         )
-        self._btn_start.pack(pady=5)
+        self._btn_start.pack(side="left", padx=(0, 6))
 
         self._btn_stop = tk.Button(
-            btn_col, text="■  STOP",
-            bg=RED, fg="#fff", activebackground="#c0303a",
-            font=("Courier New", 12, "bold"),
-            width=12, relief="flat", cursor="hand2",
+            btn_row, text="■  Stop",
+            bg=RED, fg="#ffffff",
+            activebackground=RED_HOVER, activeforeground="#ffffff",
+            disabledforeground="#8a4b4f",
+            font=(FONT_UI, 10, "bold"),
+            width=9, pady=5, relief="flat", cursor="hand2",
             state="disabled",
             command=self._stop,
         )
-        self._btn_stop.pack(pady=5)
+        self._btn_stop.pack(side="left", padx=(0, 6))
 
-        # ── Status line ────────────────────────────────────────────────
-        self._status_var = tk.StringVar(value="■ Idle")
+        self._btn_reset = tk.Button(
+            btn_row, text="↺ Reset",
+            bg=SURFACE_ALT, fg=FG,
+            activebackground=BORDER_BRIGHT, activeforeground=FG,
+            disabledforeground=FG_MUTED,
+            font=(FONT_UI, 9, "bold"),
+            width=8, pady=5, relief="flat", cursor="hand2",
+            command=self._reset_all,
+        )
+        self._btn_reset.pack(side="left")
+
+        spd_row = tk.Frame(ctrl, bg=SURFACE)
+        spd_row.pack(fill="x")
         tk.Label(
-            self, textvariable=self._status_var,
-            bg=BG, fg=AMBER,
-            font=("Courier New", 10),
-        ).pack(anchor="w", padx=22, pady=(0, 6))
+            spd_row, text="Speed:",
+            bg=SURFACE, fg=FG_DIM,
+            font=(FONT_UI, 8, "bold"),
+        ).pack(side="left", padx=(0, 6))
 
-        # ── Pipeline diagram ───────────────────────────────────────────
-        pipe_frame = tk.Frame(self, bg=BG)
-        pipe_frame.pack(fill="x", padx=10)
+        for label, mult in SPEED_OPTIONS:
+            btn = tk.Button(
+                spd_row, text=label,
+                font=(FONT_UI, 8, "bold"),
+                padx=7, pady=2, relief="flat", cursor="hand2",
+                command=lambda m=mult: self._set_speed(m),
+            )
+            btn.pack(side="left", padx=2)
+            self._speed_btns[mult] = btn
+        self._refresh_speed_buttons()
+
+    def _kpi_card(
+        self,
+        parent: tk.Frame,
+        title: str,
+        value_var: tk.StringVar,
+        sub_var: tk.StringVar,
+        color: str,
+    ) -> tk.Frame:
+        card = tk.Frame(
+            parent, bg=SURFACE,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        tk.Frame(card, bg=color, height=3).pack(fill="x")
+        body = tk.Frame(card, bg=SURFACE, padx=14, pady=6)
+        body.pack(fill="both", expand=True)
         tk.Label(
-            pipe_frame, text="PRODUCTION PIPELINE",
-            bg=BG, fg=FG_DIM,
-            font=("Courier New", 9, "bold"),
-        ).pack(anchor="w", padx=10, pady=(0, 3))
-        self._build_pipeline(pipe_frame)
+            body, text=title,
+            bg=SURFACE, fg=FG_DIM,
+            font=(FONT_UI, 8, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            body, textvariable=value_var,
+            bg=SURFACE, fg=color,
+            font=(FONT_MONO, 21, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            body, textvariable=sub_var,
+            bg=SURFACE, fg=FG_MUTED,
+            font=(FONT_UI, 8),
+        ).pack(anchor="w")
+        return card
 
-        # ── Divider ────────────────────────────────────────────────────
-        tk.Frame(self, bg=ACCENT, height=2).pack(fill="x")
+    def _build_pipeline_section(self, parent: tk.Frame) -> None:
+        card = tk.Frame(
+            parent, bg=SURFACE, padx=14, pady=10,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        card.pack(fill="x", pady=(0, 10))
 
-        # ── Rejection log ──────────────────────────────────────────────
-        log_area = tk.Frame(self, bg=BG, padx=20, pady=10)
-        log_area.pack(fill="both", expand=True)
+        top = tk.Frame(card, bg=SURFACE)
+        top.pack(fill="x", pady=(0, 8))
 
         tk.Label(
-            log_area, text="REJECTION LOG",
-            bg=BG, fg=FG_DIM,
-            font=("Courier New", 9, "bold"),
-        ).pack(anchor="w", pady=(0, 4))
+            top, text="LIVE PRODUCTION FLOW",
+            bg=SURFACE, fg=FG,
+            font=(FONT_UI, 10, "bold"),
+        ).pack(side="left")
+
+        legend = tk.Frame(top, bg=SURFACE)
+        legend.pack(side="right")
+        legend_items = (
+            ("Barrel",    COMP_COLORS["barrel"]),
+            ("Tip",       COMP_COLORS["tip"]),
+            ("Cartridge", COMP_COLORS["cartridge"]),
+            ("Cap",       COMP_COLORS["cap"]),
+            ("Pen",       COMP_COLORS["pen"]),
+            ("Rejected",  RED),
+        )
+        for name, col in legend_items:
+            tk.Label(
+                legend, text="●", bg=SURFACE, fg=col,
+                font=(FONT_UI, 10, "bold"),
+            ).pack(side="left", padx=(8, 2))
+            tk.Label(
+                legend, text=name, bg=SURFACE, fg=FG_DIM,
+                font=(FONT_UI, 8),
+            ).pack(side="left")
+
+        # Plain-English live step narrative banner
+        banner = tk.Frame(
+            card, bg=SURFACE_HEADER,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        banner.pack(fill="x", pady=(0, 10))
+        self._banner_stripe = tk.Frame(banner, bg=ACCENT, width=5)
+        self._banner_stripe.pack(side="left", fill="y")
+
+        self._step_var = tk.StringVar(
+            value="Ready — Press Start to watch parts get made, inspected, binned, assembled, and shipped."
+        )
+        self._step_label = tk.Label(
+            banner, textvariable=self._step_var,
+            bg=SURFACE_HEADER, fg=FG,
+            font=(FONT_UI, 9, "bold"),
+            padx=12, pady=7, anchor="w",
+        )
+        self._step_label.pack(fill="x")
+
+        self._build_pipeline_canvas(card)
+
+    def _build_pipeline_canvas(self, parent: tk.Frame) -> None:
+        wrap = tk.Frame(parent, bg=SURFACE)
+        wrap.pack(fill="x")
+
+        c = tk.Canvas(
+            wrap, bg=SURFACE_HEADER, width=_CW, height=_CH,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        c.pack(anchor="center")
+        self._pipe_canvas = c
+
+        # Column headers explaining each step in plain words
+        headers = (
+            (_X_LABEL, "COMPONENT",  "4 part types"),
+            (_X_MAKE,  "1. MAKE",    "5% defect rate"),
+            (_X_QC,    "2. PART QC", "reject bad parts"),
+            (_X_BIN,   "3. READY BIN", "wait for full set"),
+            (_X_ASSM,  "4. ASSEMBLY", "4 parts -> 1 pen"),
+            (_X_FQC,   "5. FINAL QC", "2% defect rate"),
+            (_X_PACK,  "6. PACKAGE", "wrap pen"),
+            (_X_SHIP,  "7. SHIPPED", "done"),
+        )
+        for hx, title, sub in headers:
+            c.create_text(
+                hx, 15, text=title, fill=FG,
+                font=(FONT_UI, 8, "bold"),
+            )
+            c.create_text(
+                hx, 29, text=sub, fill=FG_MUTED,
+                font=(FONT_UI, 7),
+            )
+        c.create_line(14, 41, _CW - 14, 41, fill=BORDER, width=1)
+
+        def stage_box(
+            cx: float, cy: float, w: float, h: float, label: str, key: str
+        ) -> int:
+            pts = _rounded_rect_points(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, 8)
+            poly = c.create_polygon(
+                pts, fill=SURFACE_ALT, outline=BORDER_BRIGHT, width=1.4, smooth=False
+            )
+            txt = c.create_text(
+                cx, cy, text=label, fill=FG_DIM,
+                font=(FONT_UI, 8, "bold"), justify="center",
+            )
+            self._stage_items[key] = (poly, txt)
+            return txt
+
+        def arrow(x1: float, y1: float, x2: float, y2: float) -> None:
+            c.create_line(
+                x1, y1, x2, y2, fill=FG_MUTED, width=1.6,
+                arrow=tk.LAST, arrowshape=(6, 8, 3.5),
+            )
+
+        # Component lanes
+        for name, y in _LANE_Y.items():
+            title = name.capitalize()
+            color = COMP_COLORS[name]
+
+            # Left component pill label
+            pill = _rounded_rect_points(_X_LABEL - 44, y - 15, _X_LABEL + 44, y + 15, 8)
+            c.create_polygon(pill, fill=SURFACE, outline=BORDER, width=1)
+            c.create_oval(_X_LABEL - 35, y - 5, _X_LABEL - 25, y + 5, fill=color, outline="")
+            c.create_text(
+                _X_LABEL - 19, y, text=title, anchor="w",
+                fill=FG, font=(FONT_UI, 9, "bold"),
+            )
+
+            c.create_line(_X_LABEL + 44, y, _X_MAKE - 50, y, fill=BORDER, width=1, dash=(3, 3))
+
+            stage_box(_X_MAKE, y, 100, 36, f"Make\n{title}", f"make_{name}")
+            stage_box(_X_QC,   y,  96, 36, "Part QC",        f"qc_{name}")
+            bin_tid = stage_box(_X_BIN,  y, 100, 36, "Bin · 0\nempty", f"bin_{name}")
+            self._bin_texts[name] = bin_tid
+
+            arrow(_X_MAKE + 50, y, _X_QC  - 48, y)
+            arrow(_X_QC   + 48, y, _X_BIN - 50, y)
+            arrow(_X_BIN  + 50, y, _X_ASSM - 52, _ASSM_IN_Y[name])
+
+        # Downstream shared stations
+        stage_box(
+            _X_ASSM, _CTR_Y, 104, 180, "Assembly\n\n4 Parts\n→ 1 Pen", "assembly"
+        )
+        stage_box(_X_FQC,  _CTR_Y, 96, 54, "Final QC\nInspect Pen", "final_qc")
+        stage_box(_X_PACK, _CTR_Y, 88, 54, "Package\nWrap Pen",     "packaging")
+        self._ship_text_id = stage_box(
+            _X_SHIP, _CTR_Y, 80, 54, "Shipped\n0 pens", "shipped"
+        )
+
+        arrow(_X_ASSM + 52, _CTR_Y, _X_FQC  - 48, _CTR_Y)
+        arrow(_X_FQC  + 48, _CTR_Y, _X_PACK - 44, _CTR_Y)
+        arrow(_X_PACK + 44, _CTR_Y, _X_SHIP - 40, _CTR_Y)
+
+    def _build_rejection_log(self, parent: tk.Frame) -> None:
+        card = tk.Frame(
+            parent, bg=SURFACE, padx=14, pady=10,
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        card.pack(fill="both", expand=True)
+
+        hdr = tk.Frame(card, bg=SURFACE)
+        hdr.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            hdr, text="QUALITY REJECTION LOG",
+            bg=SURFACE, fg=FG,
+            font=(FONT_UI, 10, "bold"),
+        ).pack(side="left")
+
+        self._log_count_var = tk.StringVar(value="0 entries")
+        tk.Label(
+            hdr, textvariable=self._log_count_var,
+            bg=SURFACE_ALT, fg=FG_DIM,
+            font=(FONT_UI, 8, "bold"),
+            padx=8, pady=2,
+        ).pack(side="right")
+        tk.Label(
+            hdr, text="Every item rejected at Part QC or Final QC appears here",
+            bg=SURFACE, fg=FG_MUTED,
+            font=(FONT_UI, 8),
+        ).pack(side="right", padx=(0, 10))
 
         style = ttk.Style(self)
-        style.theme_use("default")
-        style.configure("HMI.Treeview",
-                        background=PANEL, foreground=FG,
-                        fieldbackground=PANEL, rowheight=22,
-                        font=("Courier New", 9))
-        style.configure("HMI.Treeview.Heading",
-                        background=HEADER, foreground=ACCENT,
-                        font=("Courier New", 9, "bold"), relief="flat")
-        style.map("HMI.Treeview",
-                  background=[("selected", ACCENT)],
-                  foreground=[("selected", "#000")])
+        style.theme_use("clam")
+        style.configure(
+            "HMI.Treeview",
+            background=SURFACE_HEADER,
+            foreground=FG,
+            fieldbackground=SURFACE_HEADER,
+            borderwidth=0,
+            rowheight=25,
+            font=(FONT_UI, 9),
+        )
+        style.configure(
+            "HMI.Treeview.Heading",
+            background=SURFACE_ALT,
+            foreground=ACCENT,
+            borderwidth=0,
+            relief="flat",
+            font=(FONT_UI, 9, "bold"),
+            padding=(8, 5),
+        )
+        style.map(
+            "HMI.Treeview",
+            background=[("selected", "#1e3a5f")],
+            foreground=[("selected", FG)],
+        )
 
-        cols = ("Item", "Station", "Reason")
-        wrap = tk.Frame(log_area, bg=BG)
+        wrap = tk.Frame(card, bg=SURFACE_HEADER, highlightthickness=1, highlightbackground=BORDER)
         wrap.pack(fill="both", expand=True)
 
+        cols = ("#", "Time", "Item", "Station", "Reason")
         self._tree = ttk.Treeview(
             wrap, columns=cols, show="headings",
-            style="HMI.Treeview", height=10,
+            style="HMI.Treeview", height=5,
         )
-        for col, w in zip(cols, (170, 180, 260)):
-            self._tree.heading(col, text=col)
-            self._tree.column(col, width=w, anchor="w")
+        widths  = (48, 86, 150, 180, 420)
+        anchors = ("center", "center", "w", "w", "w")
+        for col, w, anc in zip(cols, widths, anchors):
+            self._tree.heading(col, text=col, anchor=anc)
+            self._tree.column(col, width=w, minwidth=w, anchor=anc)
+
+        self._tree.tag_configure("odd",  background=SURFACE_HEADER)
+        self._tree.tag_configure("even", background="#172236")
 
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self._tree.yview)
         self._tree.configure(yscrollcommand=sb.set)
         self._tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        tk.Frame(self, bg=BG, height=8).pack()
-
-    def _counter_tile(self, label: str, var: tk.StringVar,
-                      color: str, parent: tk.Frame, col: int) -> None:
-        tile = tk.Frame(parent, bg=PANEL, padx=22, pady=10)
-        tile.grid(row=0, column=col, padx=10)
-        tk.Label(tile, text=label, bg=PANEL, fg=FG_DIM,
-                 font=("Courier New", 9)).pack()
-        tk.Label(tile, textvariable=var, bg=PANEL, fg=color,
-                 font=("Courier New", 30, "bold")).pack()
+        self._empty_log = tk.Label(
+            wrap,
+            text="No rejections recorded yet — all inspected parts and pens passed.",
+            bg=SURFACE_HEADER, fg=FG_MUTED,
+            font=(FONT_UI, 9, "italic"),
+        )
+        self._empty_log.place(relx=0.49, rely=0.55, anchor="center")
 
     # ------------------------------------------------------------------
-    # Pipeline canvas
+    # Pipeline & visual state helpers
     # ------------------------------------------------------------------
 
-    def _build_pipeline(self, parent: tk.Frame) -> None:
-        """
-        Draw the static pipeline and store canvas item IDs so individual
-        stage boxes can be highlighted later via _highlight_stage().
+    def _default_box_style(self, stage: str) -> tuple[str, str, float, str]:
+        """Return (fill, outline, width, text_color) for an inactive stage."""
+        if stage.startswith("bin_"):
+            name = stage[4:]
+            if self._bin_counts.get(name, 0) > 0:
+                return SURFACE_ALT, COMP_COLORS[name], 1.8, FG
+        if stage == "shipped" and self._n_assembled > 0:
+            return SURFACE_ALT, GREEN, 1.8, FG
+        return SURFACE_ALT, BORDER_BRIGHT, 1.4, FG_DIM
 
-        Layout mirrors anim.py:
-          4 component lanes (barrel / tip / cartridge / cap)
-            each: [MAKE] → [QC] → [BIN] ─┐
-                                           ├→ [ASSEMBLY] → [FINAL QC] → [PACK] → [SHIP]
-        """
-        c = tk.Canvas(parent, bg=PANEL, width=_CW, height=_CH,
-                      highlightthickness=0)
-        c.pack(padx=10, pady=(0, 8))
-        self._pipe_canvas = c
-
-        abbr = {"barrel": "BAR", "tip": "TIP", "cartridge": "CART", "cap": "CAP"}
-
-        def box(cx: int, cy: int, label: str, key: str) -> None:
-            x0, y0 = cx - _BHW, cy - _BHH
-            x1, y1 = cx + _BHW, cy + _BHH
-            r = c.create_rectangle(x0, y0, x1, y1,
-                                   fill=PANEL, outline=FG_DIM, width=1)
-            t = c.create_text(cx, cy, text=label, fill=FG_DIM,
-                              font=("Courier New", 7, "bold"), justify="center")
-            self._stage_items[key] = (r, t)
-
-        def arrow(x1: int, y1: int, x2: int, y2: int) -> None:
-            c.create_line(x1, y1, x2, y2, fill=FG_DIM, width=1,
-                          arrow=tk.LAST, arrowshape=(5, 7, 3))
-
-        # Component lanes
-        for name, y in _LANE_Y.items():
-            s = abbr[name]
-            box(_X_MAKE, y, f"MAKE\n{s}",   f"make_{name}")
-            box(_X_QC,   y, f"QC\n{s}",     f"qc_{name}")
-            box(_X_BIN,  y, f"BIN\n{s}",    f"bin_{name}")
-            arrow(_X_MAKE + _BHW, y,          _X_QC  - _BHW, y)
-            arrow(_X_QC  + _BHW, y,          _X_BIN - _BHW, y)
-            # diagonal convergence from BIN → ASSEMBLY
-            arrow(_X_BIN + _BHW, y,          _X_ASSM - _BHW, _CTR_Y)
-
-        # Downstream stations (shared centre row)
-        box(_X_ASSM, _CTR_Y, "ASSM",        "assembly")
-        box(_X_FQC,  _CTR_Y, "FINAL\nQC",   "final_qc")
-        box(_X_PACK, _CTR_Y, "PACK",        "packaging")
-        box(_X_SHIP, _CTR_Y, "SHIP",        "shipped")
-
-        arrow(_X_ASSM + _BHW, _CTR_Y,       _X_FQC  - _BHW, _CTR_Y)
-        arrow(_X_FQC  + _BHW, _CTR_Y,       _X_PACK - _BHW, _CTR_Y)
-        arrow(_X_PACK + _BHW, _CTR_Y,       _X_SHIP - _BHW, _CTR_Y)
-
-    # ------------------------------------------------------------------
-    # Stage highlighting
-    # ------------------------------------------------------------------
-
-    def _highlight_stage(self, stage: str, component: str) -> None:
-        """Light up the active stage box in the component's colour."""
-        if self._active_stage and self._active_stage in self._stage_items:
-            r, t = self._stage_items[self._active_stage]
-            self._pipe_canvas.itemconfig(r, fill=PANEL, outline=FG_DIM)
-            self._pipe_canvas.itemconfig(t, fill=FG_DIM)
-
-        self._active_stage = stage
+    def _restore_stage(self, stage: str) -> None:
         if stage not in self._stage_items:
             return
-        color = COMP_COLORS.get(component, ACCENT)
-        r, t = self._stage_items[stage]
-        self._pipe_canvas.itemconfig(r, fill=color, outline=color)
-        self._pipe_canvas.itemconfig(t, fill="#111111")
+        poly, txt = self._stage_items[stage]
+        fill, outline, width, fg = self._default_box_style(stage)
+        self._pipe_canvas.itemconfig(poly, fill=fill, outline=outline, width=width)
+        self._pipe_canvas.itemconfig(txt, fill=fg)
+
+    def _highlight_stage(
+        self, stage: str, component: str, detail: str, outcome: str
+    ) -> None:
+        if self._active_stage and self._active_stage != stage:
+            self._restore_stage(self._active_stage)
+
+        self._active_stage = stage
+        if stage in self._stage_items:
+            poly, txt = self._stage_items[stage]
+            if outcome == "reject":
+                fill = RED
+                fg   = COMP_CONTRAST["reject"]
+                outl = "#fca5a5"
+            else:
+                fill = COMP_COLORS.get(component, ACCENT)
+                fg   = COMP_CONTRAST.get(component, "#0f172a")
+                outl = FG
+            self._pipe_canvas.itemconfig(poly, fill=fill, outline=outl, width=2.2)
+            self._pipe_canvas.itemconfig(txt, fill=fg)
+
+        if detail:
+            self._step_var.set(detail)
+            stripe = RED if outcome == "reject" else COMP_COLORS.get(component, ACCENT)
+            self._banner_stripe.config(bg=stripe)
+            self._step_label.config(fg="#fecaca" if outcome == "reject" else FG)
+
+    def _update_bins(self, bins: dict[str, int]) -> None:
+        self._bin_counts = dict(bins)
+        for name, count in self._bin_counts.items():
+            tid = self._bin_texts[name]
+            label = f"Bin · {count}\nready" if count > 0 else "Bin · 0\nempty"
+            self._pipe_canvas.itemconfig(tid, text=label)
+            key = f"bin_{name}"
+            if self._active_stage != key:
+                self._restore_stage(key)
 
     def _reset_pipeline(self) -> None:
-        for r, t in self._stage_items.values():
-            self._pipe_canvas.itemconfig(r, fill=PANEL, outline=FG_DIM)
-            self._pipe_canvas.itemconfig(t, fill=FG_DIM)
         self._active_stage = None
+        for key in self._stage_items:
+            self._restore_stage(key)
+
+    def _update_yield_metrics(self) -> None:
+        total_rej = self._n_part_rej + self._n_pen_rej
+        total_qc  = self._n_passed_qc + total_rej
+        self._rejected_var.set(str(total_rej))
+        self._reject_sub_var.set(f"{self._n_part_rej} parts · {self._n_pen_rej} pens")
+        if total_qc == 0:
+            self._yield_var.set("—")
+            self._yield_sub_var.set("0 / 0 QC checks passed")
+        else:
+            pct = (self._n_passed_qc / total_qc) * 100.0
+            self._yield_var.set(f"{pct:.1f}%")
+            self._yield_sub_var.set(f"{self._n_passed_qc} / {total_qc} QC checks passed")
 
     # ------------------------------------------------------------------
     # Controls
     # ------------------------------------------------------------------
 
+    def _set_speed(self, mult: float) -> None:
+        self._speed_mult = mult
+        self._refresh_speed_buttons()
+
+    def _refresh_speed_buttons(self) -> None:
+        for mult, btn in self._speed_btns.items():
+            if mult == self._speed_mult:
+                btn.config(bg=ACCENT, fg="#0f172a", activebackground=ACCENT)
+            else:
+                btn.config(bg=SURFACE_ALT, fg=FG_DIM, activebackground=BORDER_BRIGHT)
+
+    def _clear_run_state(self) -> None:
+        self._n_assembled = 0
+        self._n_part_rej  = 0
+        self._n_pen_rej   = 0
+        self._n_passed_qc = 0
+        self._bin_counts  = {n: 0 for n in ProductionLine.COMPONENT_NAMES}
+
+        self._assembled_var.set("0")
+        self._update_yield_metrics()
+        self._pipe_canvas.itemconfig(self._ship_text_id, text="Shipped\n0 pens")
+        self._update_bins(self._bin_counts)
+        self._reset_pipeline()
+
+        self._tree.delete(*self._tree.get_children())
+        self._log_count_var.set("0 entries")
+        self._empty_log.place(relx=0.49, rely=0.55, anchor="center")
+
     def _start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
-        self._n_assembled = 0
-        self._n_rejected  = 0
-        self._assembled_var.set("0")
-        self._rejected_var.set("0")
-        self._tree.delete(*self._tree.get_children())
-        self._status_var.set("● Running")
-        self._reset_pipeline()
+        self._clear_run_state()
+        self._status_var.set("RUNNING")
+        self._status_dot.config(fg=GREEN)
+        self._banner_stripe.config(bg=ACCENT)
+        self._step_label.config(fg=FG)
+        self._step_var.set("Starting production line...")
 
         self._stop_event.clear()
         random.seed(42)
-        line = InstrumentedLine(self._q, self._stop_event)
+        line = InstrumentedLine(
+            self._q,
+            self._stop_event,
+            get_delay=lambda: STEP_DELAY / self._speed_mult,
+        )
         self._thread = threading.Thread(target=line.run_until_stopped, daemon=True)
         self._thread.start()
 
         self._btn_start.config(state="disabled")
+        self._btn_reset.config(state="disabled")
         self._btn_stop.config(state="normal")
 
     def _stop(self) -> None:
         self._stop_event.set()
         self._btn_stop.config(state="disabled")
+        self._status_var.set("STOPPING...")
+        self._status_dot.config(fg=AMBER)
+
+    def _reset_all(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._clear_run_state()
+        self._status_var.set("IDLE")
+        self._status_dot.config(fg=AMBER)
+        self._banner_stripe.config(bg=ACCENT)
+        self._step_label.config(fg=FG)
+        self._step_var.set(
+            "Ready — Press Start to watch parts get made, inspected, binned, assembled, and shipped."
+        )
 
     # ------------------------------------------------------------------
-    # Event pump  (UI thread, every 50 ms)
+    # Event pump (UI thread, every 40 ms)
     # ------------------------------------------------------------------
 
     def _poll(self) -> None:
@@ -424,24 +933,73 @@ class HMI(tk.Tk):
                 t = evt["type"]
                 if t == EVT_ASSEMBLED:
                     self._n_assembled += 1
+                    self._n_passed_qc += 1  # final QC passed for shipped pen
                     self._assembled_var.set(str(self._n_assembled))
+                    unit = "pen" if self._n_assembled == 1 else "pens"
+                    self._pipe_canvas.itemconfig(
+                        self._ship_text_id,
+                        text=f"Shipped\n{self._n_assembled} {unit}",
+                    )
+                    self._update_yield_metrics()
+                elif t == EVT_BINS:
+                    # Each component entering a bin passed Part QC
+                    prev_total = sum(self._bin_counts.values())
+                    new_total  = sum(evt["bins"].values())
+                    if new_total > prev_total:
+                        self._n_passed_qc += new_total - prev_total
+                        self._update_yield_metrics()
+                    self._update_bins(evt["bins"])
                 elif t == EVT_REJECTED:
-                    self._n_rejected += 1
-                    self._rejected_var.set(str(self._n_rejected))
-                    self._tree.insert("", "end", values=(
-                        evt["item"], evt["station"], evt["reason"],
-                    ))
+                    if evt.get("kind") == "pen":
+                        self._n_pen_rej += 1
+                    else:
+                        self._n_part_rej += 1
+                    total_rej = self._n_part_rej + self._n_pen_rej
+                    self._update_yield_metrics()
+                    self._empty_log.place_forget()
+                    tag = "even" if total_rej % 2 == 0 else "odd"
+                    self._tree.insert(
+                        "", "end",
+                        values=(
+                            total_rej,
+                            datetime.now().strftime("%H:%M:%S"),
+                            evt["item"],
+                            evt["station"],
+                            evt["reason"],
+                        ),
+                        tags=(tag,),
+                    )
+                    self._log_count_var.set(
+                        f"{total_rej} {'entry' if total_rej == 1 else 'entries'}"
+                    )
                     self._tree.yview_moveto(1.0)
                 elif t == EVT_STAGE:
-                    self._highlight_stage(evt["stage"], evt["component"])
+                    self._highlight_stage(
+                        evt["stage"],
+                        evt["component"],
+                        evt.get("detail", ""),
+                        evt.get("outcome", "active"),
+                    )
                 elif t == EVT_STATUS:
                     self._status_var.set(evt["msg"])
+                    self._status_dot.config(
+                        fg=GREEN if evt.get("state") == "running" else AMBER
+                    )
                 elif t == EVT_STOPPED:
                     self._reset_pipeline()
                     self._btn_start.config(state="normal")
+                    self._btn_reset.config(state="normal")
+                    self._btn_stop.config(state="disabled")
+                    self._banner_stripe.config(bg=AMBER)
+                    self._step_label.config(fg=FG)
+                    self._step_var.set(
+                        f"Production stopped — {self._n_assembled} pens shipped, "
+                        f"{self._n_part_rej + self._n_pen_rej} items rejected. "
+                        "Press Start to run again or Reset to clear."
+                    )
         except queue.Empty:
             pass
-        self.after(50, self._poll)
+        self.after(40, self._poll)
 
 
 # ---------------------------------------------------------------------------
